@@ -2,6 +2,31 @@
 
 Newest first. Each entry says what was found, what changed, and the reason.
 
+## 2026-12-02: Extra checks (notebook 4)
+
+Three doubts about the main result, each checked in `4_extra_checks.ipynb`. The main runs and notebook 3 were not changed.
+
+**Second faithfulness judge (MiniCheck).**
+- Doubt: HHEM is in the DPO reward, so the tuned model may have learned to please HHEM.
+- MiniCheck-Flan-T5-Large (Tang et al. 2024, MIT licence) was never used in training. The context is cut into 500-word chunks of whole sentences. Each answer sentence (over 2 words) gets its best support over the chunks, and the answer score is the mean over sentences. Under 0.5 counts as unsupported, the same cut as HHEM.
+- Runs in bf16: 7x faster than fp32, mean score difference 0.002 on 30 test answers.
+- Zero-shot is skipped (`MINICHECK_SKIP_MODES`). Each 6,000-token excerpt is 10 chunks, which took about 30 s per answer, and zero-shot is only a baseline.
+- On a small GPU under WSL, long scoring runs twice ended in a CUDA "unknown error" (a driver reset, not a code bug). Scores are saved per answer in `results/minicheck/`, so the scoring was restarted with batch 4 instead of 8 and finished.
+- Result: same ranking as HHEM. Agent mode MiniCheck: tuned 1.7B 0.738, Qwen3-4B 0.613, Qwen3-8B 0.594, base 1.7B 0.525, Ministral 0.365. All differences with the tuned model are significant. The judges agree moderately on single answers (Spearman 0.517 over 1,800 answers).
+
+**Unseen meetings.**
+- Doubt: the test set was used to compare the three DPO attempts, so the final settings may fit the test set.
+- 150 questions (19 general, 131 specific) from 26 meetings of QMSum's validation split. The meetings of the first 60 validation questions were left out, because notebook 2 used them for the SFT eval loss. No meeting is shared with train or test. Called "unseen meetings", not "validation split", since nothing was tuned on them.
+- Result (agent ROUGE-L, test to unseen): tuned 1.7B 0.245 to 0.220, base 1.7B 0.202 to 0.195, Qwen3-4B 0.211 to 0.206, Ministral 0.152 to 0.151. Only the tuned model drops clearly, so part of its test gain came from tuning on the test set. It still beats every model on ROUGE-L, HHEM (0.852) and MiniCheck (0.712) on unseen meetings, all significant. On BERTScore the 4B is ahead in agent mode (0.217 vs 0.200), and the tuned model in rag mode (0.211 vs 0.204).
+- Qwen3-8B was not run (needs a 16 GB GPU).
+
+**Second DPO seed and a rerun in a fresh install.**
+- Doubt: DPO was trained once, so a lucky run could explain the result.
+- DPO was retrained from the same SFT adapter and the same pairs and split, with `seed=7` instead of 42 (`SEED_CHECK`). It took 26 minutes.
+- The environment had been rebuilt with newer libraries, so the final adapter also answered the rag test set again. All 150 answers were identical, so the seed comparison is not mixed up with a software change.
+- Result (seed 7 vs seed 42, agent): ROUGE-L 0.238 vs 0.245, HHEM 0.849 vs 0.858, MiniCheck 0.734 vs 0.738. None of these differences are significant. Seed 7 also loops a bit more (15% vs 9% of agent answers) and writes longer answers (70 vs 63 words). It still beats Qwen3-4B and Qwen3-8B on ROUGE-L, HHEM and MiniCheck, all significant.
+- Timings for notebook 4 go to `results/timings_checks.csv`, so the cost tables of notebook 3 do not change.
+
 ## 2026-11-24: Zero-shot faithfulness scored on a cloud GPU
 
 - Zero-shot faithfulness was skipped before because HHEM ran out of memory on the 6,000-token input (see the 2026-11-20 entry below). It was needed for the slide that shows what each step adds.

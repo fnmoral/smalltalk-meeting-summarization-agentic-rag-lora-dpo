@@ -138,3 +138,12 @@ LOOP_BELOW = 0.8                               # an answer with a smaller share 
 FAITH_SKIP_MODES = ['zeroshot']                # zeroshot needs about 8 GB in HHEM, scored once on a 16 GB cloud GPU (see report_notes.md)
 GAP_MODE = 'agent'                             # mode used for the gap-closed table and the main chart
 FINAL_RUN = 'runs/qwen3_17b_dpo_agent.jsonl'   # run shown in the error analysis
+
+# Extra checks (notebook 4)
+
+MINICHECK_MODEL = 'lytang/MiniCheck-Flan-T5-Large'   # second faithfulness judge, never used in training
+MINICHECK_CHUNK_WORDS = 500    # context chunk size the MiniCheck authors use for this model
+MINICHECK_MAX_TOKENS = 2048    # longest chunk + sentence input, also from the authors
+MINICHECK_BATCH = 4            # chunks scored at once, 8 crashed the GPU driver twice in long runs on a small GPU
+MINICHECK_SKIP_MODES = ['zeroshot']   # 10 chunks per 6,000-token transcript took about 30 s per answer, and zeroshot is only a baseline
+SEED_CHECK = 7                 # DPO is trained again with this seed (the first run used SEED) to see how much training luck moves the scores

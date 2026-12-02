@@ -1,0 +1,13 @@
+step,model,seconds,peak_gb,tokens,tflops,gpu,stopped,when
+dpo_train_seed_check,qwen3_17b,1539.2,2.72,1048684,14262.1,local GPU,False,2026-12-01T23:05:24
+answer_rag,qwen3_17b_dpo_rag,813.1,2.67,324800,1104.3,local GPU,False,2026-12-01T23:19:38
+answer_agent,qwen3_17b_dpo_agent,1540.1,2.37,436305,1483.4,local GPU,False,2026-12-01T23:45:18
+answer_rag,qwen3_17b_dpo_rag,733.3,2.8,323560,1100.1,local GPU,False,2026-12-01T23:58:03
+answer_rag,qwen3_17b_base_rag,541.6,2.37,330575,1124.0,local GPU,False,2026-12-02T00:50:06
+answer_agent,qwen3_17b_base_agent,1537.6,2.3,384327,1306.7,local GPU,False,2026-12-02T01:15:44
+answer_rag,qwen3_17b_dpo_rag,793.0,2.7,326880,1111.4,local GPU,False,2026-12-02T01:29:22
+answer_agent,qwen3_17b_dpo_agent,1421.0,2.37,473501,1609.9,local GPU,False,2026-12-02T01:53:03
+answer_rag,qwen3_4b_base_rag,939.4,3.95,334990,2679.9,local GPU,False,2026-12-02T04:25:00
+answer_agent,qwen3_4b_base_agent,1260.9,3.64,362561,2900.5,local GPU,False,2026-12-02T04:46:01
+answer_rag,ministral3_3b_base_rag,942.7,3.71,350321,2382.2,local GPU,False,2026-12-02T05:08:40
+answer_agent,ministral3_3b_base_agent,3509.0,3.64,1303898,8866.5,local GPU,False,2026-12-02T06:07:09

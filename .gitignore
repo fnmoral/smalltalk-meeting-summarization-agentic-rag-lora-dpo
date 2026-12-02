@@ -25,6 +25,7 @@ env/
 CLAUDE.md
 CLAUDE.local.md
 .claude/
+presentation_update.md
 
 # OS files
 .DS_Store

@@ -80,8 +80,8 @@ class Timer:
     Set .tokens and .flops_per_token inside the block to log the estimated compute too.
     A step stopped by an error is still logged and marked as stopped, so resumed steps can be added up."""
 
-    def __init__(self, step, model):
-        self.step, self.model = step, model
+    def __init__(self, step, model, path='results/timings.csv'):
+        self.step, self.model, self.path = step, model, path
         self.tokens, self.flops_per_token = 0, 0.0
 
     def __enter__(self):
@@ -96,7 +96,7 @@ class Timer:
         peak = torch.cuda.max_memory_allocated() / 2**30 if torch.cuda.is_available() else 0.0
         seconds = time.time() - self.start
         tflops = self.tokens * self.flops_per_token / 1e12
-        log_time(self.step, self.model, seconds, peak, self.tokens, tflops, stopped=kind is not None)
+        log_time(self.step, self.model, seconds, peak, self.tokens, tflops, stopped=kind is not None, path=self.path)
         print(f'{self.step} ({self.model}): {seconds / 60:.1f} min, peak GPU memory {peak:.1f} GB'
               + (f', {self.tokens:,} tokens, about {tflops:,.0f} TFLOPs' if self.tokens else ''))
         return False
@@ -685,15 +685,16 @@ def read_jsonl(path):
 
 
 def run_experiment(llm, mode, examples, meetings_by_id, retriever, out_path, k=cfg.K,
-                   zeroshot_tokens=cfg.ZEROSHOT_TOKENS, batch_size=4, max_new_tokens=cfg.MAX_NEW_TOKENS):
+                   zeroshot_tokens=cfg.ZEROSHOT_TOKENS, batch_size=4, max_new_tokens=cfg.MAX_NEW_TOKENS,
+                   timings='results/timings.csv'):
     """mode is 'zeroshot', 'rag' or 'agent'. Each answer also saves its time, GPU and token counts,
-    and the session's time and peak GPU memory go to results/timings.csv."""
+    and the session's time and peak GPU memory go to the timings csv."""
     done = done_keys(out_path)
     todo = [ex for ex in examples if (ex['meeting_id'], ex['query']) not in done]
     print(f'{mode}: {len(done)} done, {len(todo)} to go -> {out_path}')
     if todo:
         start_tokens = llm.tokens_in + llm.tokens_out
-        with Timer(f'answer_{mode}', Path(out_path).stem) as timer:
+        with Timer(f'answer_{mode}', Path(out_path).stem, path=timings) as timer:
             timer.flops_per_token = flops_per_token(parse_run_name(Path(out_path).stem)[0], 'answer')
             try:
                 _answer(llm, mode, todo, meetings_by_id, retriever, out_path, k, zeroshot_tokens, batch_size, max_new_tokens)
@@ -765,6 +766,15 @@ def test_subset(examples, n=None, seed=cfg.SEED):
     specific = [e for e in examples if e['qtype'] == 'specific']
     n_gen = round(n * len(general) / len(examples))
     return rng.sample(general, n_gen) + rng.sample(specific, n - n_gen)
+
+
+def unseen_subset(val_meetings, n=cfg.N_TEST, seed=cfg.SEED, n_watched=cfg.N_VAL):
+    """Questions from meetings that no step of the project looked at. They come from QMSum's validation split,
+    minus every meeting holding one of the N_VAL questions used to watch the SFT loss (notebook 2).
+    Same size and general/specific mix as the test set."""
+    examples = build_examples(val_meetings)
+    watched = {e['meeting_id'] for e in examples[:n_watched]}
+    return test_subset([e for e in examples if e['meeting_id'] not in watched], n, seed)
 
 
 def parse_run_name(name):
@@ -979,15 +989,66 @@ class Faithfulness:
         return float(np.mean(scores))
 
 
-def faith_scores(path, faith):
-    """HHEM score of every answer in a run, in row order. Scores are saved in results/faith/ one line at a time,
-    so a crash or a rerun never scores the same answer twice. Modes in FAITH_SKIP_MODES get NaN."""
+class MiniCheck:
+    """Second faithfulness judge that played no part in training: MiniCheck-Flan-T5-Large (Tang et al. 2024).
+    Follows the authors' recipe: the context is cut into chunks of about 500 words and a sentence is as supported
+    as its best chunk. The answer score is the mean over its sentences, the same rule as the NLI fallback above."""
+
+    def __init__(self, model_id=cfg.MINICHECK_MODEL):
+        import torch
+        from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+        self.device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        # bf16 was 7x faster than fp32 on a small GPU with the same scores (mean difference 0.002 on 30 answers)
+        dtype = torch.bfloat16 if self.device == 'cuda' and torch.cuda.is_bf16_supported() else torch.float32
+        self.tok = AutoTokenizer.from_pretrained(model_id, cache_dir=MODEL_DIR)
+        self.model = AutoModelForSeq2SeqLM.from_pretrained(model_id, cache_dir=MODEL_DIR, dtype=dtype).to(self.device).eval()
+        self.labels = [3, 209]   # output tokens for 'not supported' and 'supported', from the authors' code
+
+    def chunks(self, text, n=cfg.MINICHECK_CHUNK_WORDS):
+        # whole sentences packed into chunks of at most n words, no overlap
+        out, cur, count = [], [], 0
+        for s in (s for line in text.split('\n') for s in split_sentences(line)):
+            w = len(s.split())
+            if cur and count + w > n:
+                out.append(' '.join(cur))
+                cur, count = [], 0
+            cur.append(s)
+            count += w
+        return out + [' '.join(cur)] if cur else out
+
+    def support(self, chunks, sentence):
+        # probability that the sentence is supported by each chunk
+        import torch
+        probs = []
+        for i in range(0, len(chunks), cfg.MINICHECK_BATCH):
+            texts = ['predict: ' + c + self.tok.eos_token + sentence for c in chunks[i:i + cfg.MINICHECK_BATCH]]
+            enc = self.tok(texts, max_length=cfg.MINICHECK_MAX_TOKENS, truncation=True, padding=True,
+                           return_tensors='pt').to(self.device)
+            start = torch.zeros((enc['input_ids'].size(0), 1), dtype=torch.long, device=self.device)
+            with torch.no_grad():
+                logits = self.model(**enc, decoder_input_ids=start).logits[:, 0, self.labels]
+            probs += torch.softmax(logits.float(), dim=-1)[:, 1].tolist()
+        return probs
+
+    def score(self, context, answer):
+        chunks = self.chunks(context or '') or ['']
+        sents = [s for s in split_sentences(answer or '') if len(s.split()) > 2] or [answer or '']
+        return float(np.mean([max(self.support(chunks, s)) for s in sents]))
+
+
+def split_sentences(text):
+    return [s for s in re.split(r'(?<=[.!?])\s+', text.strip()) if s]
+
+
+def cached_scores(path, score_one, root, field, skip_modes=()):
+    """Score of every answer in a run, in row order. Scores are saved under root one line at a time,
+    so a crash or a rerun never scores the same answer twice. Modes in skip_modes get NaN."""
     rows = read_jsonl(path)
-    if rows and rows[0].get('mode') in cfg.FAITH_SKIP_MODES:
+    if rows and rows[0].get('mode') in skip_modes:
         return [float('nan')] * len(rows)
     # same folders as under runs/, so runs/old/x/a.jsonl and runs/a.jsonl keep separate scores
     p = Path(path)
-    cache = Path('results/faith') / (p.relative_to('runs') if p.parts[0] == 'runs' else p.name)
+    cache = Path(root) / (p.relative_to('runs') if p.parts[0] == 'runs' else p.name)
     done = {}
     if cache.exists():   # a saved score is only reused if the answer is still the same
         done = {(r['meeting_id'], r['query']): r for r in read_jsonl(cache)}
@@ -995,14 +1056,24 @@ def faith_scores(path, faith):
     for r in rows:
         key, pred = (r['meeting_id'], r['query']), r['pred'] or ''
         if key not in done or done[key]['pred'] != pred:
-            done[key] = {'meeting_id': key[0], 'query': key[1], 'pred': pred,
-                         'faithfulness': faith.score([r['context'] or ''], [pred])[0]}
+            done[key] = {'meeting_id': key[0], 'query': key[1], 'pred': pred, field: score_one(r['context'] or '', pred)}
             append_jsonl(cache, done[key])
-        out.append(done[key]['faithfulness'])
+        out.append(done[key][field])
     return out
 
 
-def evaluate_run(path, faith=None, use_bertscore=True):
+def faith_scores(path, faith):
+    # HHEM scores, saved in results/faith/. Zeroshot is skipped (FAITH_SKIP_MODES)
+    return cached_scores(path, lambda ctx, pred: faith.score([ctx], [pred])[0], 'results/faith', 'faithfulness',
+                         cfg.FAITH_SKIP_MODES)
+
+
+def minicheck_scores(path, judge):
+    # MiniCheck scores, saved in results/minicheck/. Zeroshot is skipped (MINICHECK_SKIP_MODES)
+    return cached_scores(path, judge.score, 'results/minicheck', 'minicheck', cfg.MINICHECK_SKIP_MODES)
+
+
+def evaluate_run(path, faith=None, use_bertscore=True, judge=None):
     rows = read_jsonl(path)
     preds = [r['pred'] or '' for r in rows]
     refs = [r['answer'] for r in rows]
@@ -1017,6 +1088,10 @@ def evaluate_run(path, faith=None, use_bertscore=True):
         scores = np.array(faith_scores(path, faith))
         out['faithfulness'] = float(np.mean(scores))   # NaN for skipped modes
         out['hallucination_rate'] = float(np.mean(scores < cfg.HALLUCINATION_BELOW)) if not np.isnan(scores).any() else float('nan')
+    if judge is not None:
+        mc = np.array(minicheck_scores(path, judge))
+        out['minicheck'] = float(np.mean(mc))   # NaN for skipped modes
+        out['minicheck_unsupported_rate'] = float(np.mean(mc < cfg.HALLUCINATION_BELOW)) if not np.isnan(mc).any() else float('nan')
     out['avg_words'] = float(np.mean([len(p.split()) for p in preds]))
     out['loop_rate'] = float(np.mean([distinct_share(p) < cfg.LOOP_BELOW for p in preds]))
     timed = [r['seconds'] for r in rows if 'seconds' in r]
@@ -1081,7 +1156,7 @@ def paired_bootstrap(a, b, n=2000, seed=cfg.SEED):
             'real_difference': bool(lo > 0 or hi < 0), 'b_better_share': float(np.mean(d > 0))}
 
 
-def compare_runs(path_a, path_b, faith=None):
+def compare_runs(path_a, path_b, faith=None, judge=None):
     """Per-question comparison of two runs on the questions both answered (b - a)."""
     a = {(r['meeting_id'], r['query']): r for r in read_jsonl(path_a)}
     b = {(r['meeting_id'], r['query']): r for r in read_jsonl(path_b)}
@@ -1089,12 +1164,17 @@ def compare_runs(path_a, path_b, faith=None):
     refs = [a[key]['answer'] for key in keys]
     pa, pb = [a[key]['pred'] or '' for key in keys], [b[key]['pred'] or '' for key in keys]
     out = [{'metric': 'rougeL', 'n': len(keys), **paired_bootstrap(rouge_l_each(pa, refs), rouge_l_each(pb, refs))}]
-    if faith is not None:   # saved scores from faith_scores, matched by question
-        sa = dict(zip([(r['meeting_id'], r['query']) for r in read_jsonl(path_a)], faith_scores(path_a, faith)))
-        sb = dict(zip([(r['meeting_id'], r['query']) for r in read_jsonl(path_b)], faith_scores(path_b, faith)))
+    judges = [('faithfulness', faith and (lambda p: faith_scores(p, faith))),
+              ('minicheck', judge and (lambda p: minicheck_scores(p, judge)))]
+    for metric, scores in judges:
+        if scores is None:
+            continue
+        # saved scores, matched by question
+        sa = dict(zip([(r['meeting_id'], r['query']) for r in read_jsonl(path_a)], scores(path_a)))
+        sb = dict(zip([(r['meeting_id'], r['query']) for r in read_jsonl(path_b)], scores(path_b)))
         fa, fb = [sa[key] for key in keys], [sb[key] for key in keys]
         if not np.isnan(fa + fb).any():
-            out.append({'metric': 'faithfulness', 'n': len(keys), **paired_bootstrap(fa, fb)})
+            out.append({'metric': metric, 'n': len(keys), **paired_bootstrap(fa, fb)})
     return out
 
 

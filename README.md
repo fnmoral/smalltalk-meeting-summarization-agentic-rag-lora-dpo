@@ -1,6 +1,6 @@
 # SmallTalk
 
-**Can Agentic RAG and LoRA Fine-Tuning (SFT + DPO) Help a 1.7B Model Match Larger Models in Meeting Summarization?**
+**Can a 1.7B Model with LoRA Fine-Tuning (SFT + DPO) and Agentic RAG Match Larger Off-the-Shelf Models in Meeting Summarization?**
 
 NLP 2 class project, Fanshawe College. Author: Francis Neil Moral.
 
@@ -62,6 +62,8 @@ flowchart LR
 
 Every model is loaded in 4-bit and answers the same 150 test questions, so the comparison is fair. None of the bigger models are trained.
 
+**Why the bigger models are not trained.** The point of the project is to show that a bigger model is not always the best choice for a task. A small, light model tailored to one task can often be the better option, so the question is how a tuned small model compares with the bigger models people would otherwise use as they are. Training the bigger models too would answer a different question (does fine-tuning help in general), and they would need more GPU memory than this project had.
+
 ## Dataset
 
 [QMSum](https://github.com/Yale-LILY/QMSum) (Zhong et al., NAACL 2021): 232 meetings with 1,810 questions and human-written answers. The meetings are product design meetings, academic meetings and parliament committee meetings. Many questions also mark which part of the transcript holds the answer. We use those marks, called gold spans, to check if the search finds the right chunks.
@@ -73,6 +75,7 @@ Every model is loaded in 4-bit and answers the same 150 test questions, so the c
 | ROUGE-1/2/L | How many words and phrases match the human summary |
 | BERTScore | How close the meaning is to the human summary |
 | Faithfulness (HHEM) | Is the summary supported by the text the model read? Under 0.5 counts as a hallucination. The `zeroshot` 6,000-token input needs about 8 GB of GPU memory in HHEM, so those runs were scored separately on a 16 GB cloud GPU |
+| Faithfulness (MiniCheck) | A second, independent faithfulness judge (notebook 4). HHEM is part of the DPO reward, so the model could have learned to please it. MiniCheck was never used in training. Under 0.5 counts as unsupported. Zero-shot is skipped |
 | Hit, Recall, Precision, MRR | Did the search find the chunks that hold the answer? |
 | Loop rate | Share of answers stuck repeating a phrase (under 80% distinct 4-grams) |
 | Tool use rate, format errors | How the agent behaved |
@@ -124,6 +127,39 @@ The bigger models are not trained, so this does not change the baselines. The to
 
 **Faithfulness is checked against what the model read.** This is fair inside `rag` mode, where every model reads the same chunks. In `agent` mode each model may read extra text through tools, so faithfulness there is read together with ROUGE and BERTScore, which do not depend on what the model read.
 
+## Main results
+
+Agent mode, 150 test questions. Every difference between the tuned 1.7B and the other models in ROUGE-L, HHEM and MiniCheck is significant (95% paired bootstrap).
+
+| Model | ROUGE-L | BERTScore | HHEM | MiniCheck |
+|---|---|---|---|---|
+| Tuned Qwen3-1.7B (SFT + DPO) | **0.245** | 0.242 | **0.858** | **0.738** |
+| Base Qwen3-1.7B | 0.202 | 0.227 | 0.702 | 0.525 |
+| Qwen3-4B | 0.211 | 0.248 | 0.726 | 0.613 |
+| Qwen3-8B | 0.214 | 0.243 | 0.722 | 0.594 |
+| Ministral 3 3B | 0.152 | 0.073 | 0.293 | 0.365 |
+
+**Cost.** Per answer the tuned 1.7B uses about 7.3 TFLOPs against 17.0 for Qwen3-4B (2.3x less), takes 4.9 s against 6.4 s, and peaks at 2.7 GB of GPU memory against 3.9 GB. Training took about 2.5 hours on one consumer GPU with a 3.4 GB peak, and the adapter is a 47 MB file. In 4-bit the 1.7B weights take about 1 GB, which is in the range of phone-class hardware. This was not tested on a phone.
+
+## Extra checks (notebook 4)
+
+Three checks for the obvious doubts about the main result.
+
+**1. A second faithfulness judge.** HHEM is part of the DPO reward, so a higher HHEM score could mean the model learned to please HHEM rather than to stay faithful. MiniCheck (Flan-T5-Large, Tang et al. 2024) was never used in training and gives the same ranking. The tuned 1.7B scores 0.738 in agent mode against 0.613 for Qwen3-4B and 0.594 for Qwen3-8B. Its unsupported-answer rate is 21% against 30% and 38%. The two judges agree moderately on single answers (Spearman 0.52 over 1,800 answers), which is expected since they work differently, but they agree on the ranking of the models.
+
+**2. Unseen meetings.** The test set was used to compare the three DPO attempts, so the final settings could fit the test set a little. To check, every model answered 150 questions from 26 meetings that no step of the project had looked at. They come from QMSum's validation split, minus the meetings used for the SFT loss check, and share no meeting with training or test.
+
+| Agent mode | ROUGE-L test | ROUGE-L unseen | HHEM unseen | MiniCheck unseen | BERTScore unseen |
+|---|---|---|---|---|---|
+| Tuned 1.7B | 0.245 | **0.220** | **0.852** | **0.712** | 0.200 |
+| Base 1.7B | 0.202 | 0.195 | 0.700 | 0.549 | 0.189 |
+| Qwen3-4B | 0.211 | 0.206 | 0.715 | 0.617 | 0.217 |
+| Ministral 3 3B | 0.152 | 0.151 | 0.311 | 0.392 | 0.039 |
+
+The tuned model still beats every other model on ROUGE-L, HHEM and MiniCheck on the unseen meetings, and every one of those differences is significant. But its lead is smaller: the ROUGE-L gain over the base model drops from +0.043 to +0.025, while the untrained models score about the same on both sets. So part of the test-set gain came from tuning on the test set, and the unseen numbers are the fairer estimate. On BERTScore, Qwen3-4B is ahead in agent mode (0.217 vs 0.200), and the tuned model is ahead in rag mode (0.211 vs 0.204). Qwen3-8B needs a 16 GB GPU, so it was not run on the unseen meetings.
+
+**3. Training luck.** DPO was trained a second time with a different seed (7 instead of 42), from the same SFT adapter and pairs. The second run scores almost the same (agent ROUGE-L 0.238 vs 0.245, HHEM 0.849 vs 0.858, MiniCheck 0.734 vs 0.738), none of these differences are significant, and it still beats Qwen3-4B and Qwen3-8B on every measure in the table. The final adapter was also run again in a fresh install with newer libraries: all 150 answers were identical to the saved ones.
+
 ## Files
 
 | File | What it does |
@@ -134,15 +170,16 @@ The bigger models are not trained, so this does not change the baselines. The to
 | `1_data_rag_baselines.ipynb` | Data overview, search quality, and base results for every model |
 | `2_lora_sft_dpo.ipynb` | SFT and DPO training for one small model at a time |
 | `3_final_evaluation.ipynb` | Runs the trained models and builds all tables and charts |
+| `4_extra_checks.ipynb` | The extra checks: a second faithfulness judge, unseen meetings, and a second DPO run |
 | `report_notes.md` | Changes made during the project and the reason for each, for the report |
-| `runs/` | Every model answer, one jsonl file per run (`<model>_<stage>_<mode>`), with the context it read, its tool calls, time and token counts. `runs/old/` holds the two earlier DPO attempts, described in `report_notes.md` |
-| `results/` | Result tables (csv), the main chart, saved faithfulness scores (`faith/`), training logs and the timing log |
-| `adapters/` | The final LoRA adapters of the 1.7B model after SFT and after DPO |
+| `runs/` | Every model answer, one jsonl file per run (`<model>_<stage>_<mode>`), with the context it read, its tool calls, time and token counts. `runs/old/` holds the two earlier DPO attempts, described in `report_notes.md`. Notebook 4 writes `runs/unseen/` (unseen meetings), `runs/seed7/` (second DPO run) and `runs/repro/` (the rerun in a fresh install) |
+| `results/` | Result tables (csv), the main chart, saved faithfulness scores (`faith/`, `minicheck/`), training logs and the timing logs (`timings_checks.csv` for notebook 4) |
+| `adapters/` | The final LoRA adapters of the 1.7B model after SFT and after DPO, and the second DPO run (`qwen3_17b_dpo_seed7`) |
 | `data/` | The DPO candidates: 4 summaries per DPO question with their faithfulness and ROUGE-L scores |
 
 ## How to run
 
-Run the notebooks in order: 1, 2 (once per small model, by changing `MODEL_KEY` in `config.py`), then 3. The first cells install the libraries with `pip install -r requirements.txt`.
+Run the notebooks in order: 1, 2 (once per small model, by changing `MODEL_KEY` in `config.py`), then 3, then 4 for the extra checks. Notebook 4 takes about 7 hours on a small GPU. The `SMALLTALK_PARTS` environment variable (`seed`, `unseen_small`, `unseen_big`) splits it into shorter sessions. The first cells install the libraries with `pip install -r requirements.txt`.
 
 To change a setting, edit `config.py`, save it, and run the Config cell of the notebook again. The shared code is a `.py` file and not a notebook because all three notebooks need the same functions, and a notebook can't cleanly import code from another notebook.
 
@@ -184,6 +221,7 @@ Times in `results/` were measured on one local GPU. They are only comparable wit
 
 - Baselines done for every model, SFT done
 - All runs done. In agent mode the tuned 1.7B beats Qwen3-4B, Qwen3-8B and Ministral 3 3B on ROUGE-L and faithfulness (all differences significant), with BERTScore level. See `results/` and `report_notes.md`
+- Extra checks done (notebook 4): the result holds with a second faithfulness judge, on unseen meetings (with a smaller lead) and with a second DPO seed
 
 Search quality on the 130 test questions with gold spans: MRR 0.648, Hit@8 0.915, Recall@8 0.566.
 
