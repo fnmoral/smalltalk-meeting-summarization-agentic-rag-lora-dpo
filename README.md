@@ -101,7 +101,7 @@ Every model is loaded in 4-bit and answers the same 150 test questions, so the c
 | BERTScore | How close the meaning is to the human summary. Catches correct answers written in other words, which ROUGE misses |
 | Faithfulness (HHEM) | Is the summary supported by the text the model read? Under 0.5 counts as a hallucination. ROUGE and BERTScore can be high for a summary that makes things up, so this measures the main risk of a summarizer directly. HHEM is open, small and built for this. The `zeroshot` 6,000-token input needs about 8 GB of GPU memory in HHEM, so those runs were scored separately on a 16 GB cloud GPU |
 | Faithfulness (MiniCheck) | A second, independent faithfulness judge (notebook 4). HHEM is part of the DPO reward, so the model could have learned to please it. MiniCheck was never used in training. Under 0.5 counts as unsupported. Zero-shot is skipped |
-| Hit, Recall, Precision, MRR | Did the search find the chunks that hold the answer? Separates a search failure from a writing failure |
+| Hit, Recall, Precision, MRR, NDCG | Did the search find the chunks that hold the answer, and rank them high? Separates a search failure from a writing failure |
 | Loop rate | Share of answers stuck repeating a phrase (under 80% distinct 4-grams). Added after SFT made the model loop with greedy decoding |
 | Tool use rate, format errors | How the agent behaved: does it use tools at all, and can it follow the tool format |
 | Gap closed | `(tuned small - base small) / (bigger model - base small)`. 0 means no progress, 1 means the small model caught up, above 1 means it passed the bigger model. One number that answers the project question |
@@ -114,6 +114,55 @@ Two extra checks for the agent:
 
 - **Did tools help?** The agent starts with the same chunks as `rag` mode. So on the questions where it chose to use a tool, we compare its answer with the plain `rag` answer from the same model.
 - **Did it know when to use a tool?** For questions with gold spans we know if the starting chunks already held the answer. A model with good judgment should use tools more often when they did not.
+
+## Which metrics come first, and the ones left out
+
+**Why ROUGE-L, BERTScore, faithfulness, loop rate and cost come first.** The project question is whether a small tuned model can replace a bigger one for this task. A user only sees the summary and pays for the hardware, so the main metrics judge the written answer and its cost:
+
+- **ROUGE-L:** is the summary close to what a person wrote? The standard QMSum measure, so results can be compared with the paper.
+- **BERTScore:** same question, but it accepts other wording.
+- **Faithfulness (HHEM, then MiniCheck):** does it make things up? This is the main risk of a summarizer.
+- **Loop rate:** a failure this project actually ran into after SFT.
+- **Cost:** the reason to pick a small model in the first place.
+
+All of these work the same way for every model, whatever its tokenizer, and they score the text that comes out, not what happens inside the model.
+
+**Measured but not used to rank the models: retrieval.** Hit, Recall, Precision, MRR and NDCG are the same for every model, because every model gets the same retrieved chunks. They do not separate the models. They show how much evidence the models had to work with. NDCG@k (notebook 4) gives a relevant chunk more credit the higher it is ranked:
+
+| Test set, 130 questions with gold spans | @3 | @5 | @8 (used) | @10 |
+|---|---|---|---|---|
+| Hit@k | 0.738 | 0.838 | 0.915 | 0.931 |
+| Recall@k | 0.304 | 0.426 | 0.566 | 0.605 |
+| Precision@k | 0.410 | 0.351 | 0.307 | 0.268 |
+| NDCG@k | 0.461 | 0.479 | 0.522 | 0.532 |
+
+MRR is 0.648. QMSum only says if a chunk overlaps the answer or not, so NDCG uses yes/no relevance and mostly agrees with MRR and Recall. It would matter more with a reranker or fewer chunks, where the order inside the top 8 decides what the model sees.
+
+**Measured but not used to rank the models: log-likelihood, perplexity and entropy.** Notebook 4 checks how likely each Qwen model finds the human summary when it reads the same rag prompt. These are 11,144 summary tokens over 150 test questions:
+
+| Model | Log-likelihood per token | Perplexity | Entropy |
+|---|---|---|---|
+| Base Qwen3-1.7B | -5.53 | 252.7 | 0.65 |
+| Qwen3-4B | -4.72 | 112.4 | 0.68 |
+| 1.7B + SFT | -2.27 | 9.7 | 2.27 |
+| 1.7B + SFT + DPO | -2.31 | 10.1 | 1.94 |
+
+Perplexity is exp(-log-likelihood): lower means the human wording is less surprising to the model. Entropy is how spread out the model's next-token guesses are: low means confident.
+
+What this shows:
+
+- **SFT is where the model learned the QMSum style.** Perplexity drops about 26x, from 253 to 9.7.
+- **DPO makes perplexity slightly worse (9.7 to 10.1) while the summaries get clearly better.** Rag-mode faithfulness goes from 0.654 to 0.879 and loops from 26% to 5%. DPO moves the model away from copying the human wording, towards answers the reward prefers. This is the main reason perplexity is not used to rank the models: it can go the wrong way while quality improves.
+- **The base models are confident but wrong about the wording.** Their entropy is low (about 0.65) while their perplexity is high. They are sure about their own phrasing, which is not the human one.
+- **The bigger model predicts the human wording better without writing better summaries.** Qwen3-4B has half the perplexity of the base 1.7B (112 vs 253), but in rag mode its ROUGE-L is about the same (0.205 vs 0.203).
+- **Only the Qwen models are compared.** Perplexity is per token, and Ministral splits text into different tokens, so its numbers would not be comparable. Qwen3-8B does not fit on a small GPU.
+
+**Why these other metrics still matter.**
+
+- Perplexity and loss are the right tools for watching training. The SFT eval loss (perplexity about 6.9 on the 60 held-out questions, measured in the training format, so not directly comparable with the table above) kept going down, so the model was learning without overfitting.
+- Entropy can show overconfidence and helps when choosing sampling settings.
+- NDCG and the other retrieval metrics are what you tune when changing the retriever, the chunk size or K. They are how K = 8 was chosen: 10 chunks add little recall for more prompt tokens.
+- Top-k sampling would matter if answers were sampled. Test answers use greedy decoding so every run is repeatable, and the DPO candidates use top-p 0.95, which already limits the choices.
 
 ## Design choices and why
 
@@ -148,6 +197,15 @@ The bigger models are not trained, so this does not change the baselines. The to
 **Cost is measured, not only quality.** A small model is only worth it if it is also cheaper, so every answer saves its time, its GPU and its token counts, and every training step logs its time, peak GPU memory and tokens to `results/timings.csv`. FLOPs are estimated with the standard rule from Kaplan et al. (2020): a forward pass costs about 2 FLOPs per parameter per token. SFT with LoRA costs about 6, because the gradients still pass back through the frozen model and gradient checkpointing repeats the forward pass. DPO costs about 8, because the frozen reference model adds another forward pass. Loading in 4-bit saves memory but not FLOPs, since the GPU computes in 16-bit. Times are only compared on the same GPU. The Qwen3-4B runs were made on Colab before timing was added, so notebook 1 times a sample of 20 questions again on the local GPU. The 8B reference does not fit on a small GPU, so its time is not reported.
 
 **DPO also fixes repetition loops.** Test answers use greedy decoding (always the most likely next word) so results can be repeated. After SFT, the small model sometimes got stuck repeating a phrase with greedy decoding, in about a quarter of its answers, while no base model did. The first DPO run sampled all 4 candidates with randomness, and sampled answers almost never loop, so DPO never saw the problem. Now one candidate is written greedily, and the score is multiplied by the share of distinct 4-grams, so a loop always ends up as the rejected summary. The DPO learning rate was also raised from 5e-6 to 5e-5, because the lower rate barely changed the LoRA adapter. That run fixed the loops but made answers half the human length, so the score is now also multiplied by the length ratio to the human summary, and the SFT loss on the chosen summary is added to the DPO loss (RPO), which keeps the model close to the good summaries. A repetition penalty at test time was not used, because it would change the answers of every model and the baselines would need to be rerun. See `report_notes.md` for the numbers.
+
+**The DPO reward is custom.** DPO itself is standard (Rafailov et al., 2023), and so is building pairs from the best and worst of the model's own scored answers, but the score was made for this task:
+
+`reward = (0.5 x faithfulness + 0.5 x ROUGE-L) x distinct 4-gram share x min(words, human words) / max(words, human words)`
+
+- **Faithfulness and ROUGE-L** are both needed. Faithfulness alone rewards copying a sentence from the chunks, and ROUGE-L alone rewards sounding right with made-up facts.
+- **The two factors** fixed the first two DPO attempts: repetition loops, then answers that kept getting shorter (DPO is known to exploit length, Park et al., 2024).
+- **They multiply** so that a loop or a far-off length sinks a summary however good its other scores are.
+- **Not tuned:** the weights were not tuned and the formula was not compared with other options.
 
 **DPO uses different questions than SFT.** 300 training questions are kept aside for DPO only, so the model is not judged on summaries it already memorized.
 
@@ -207,10 +265,10 @@ The tuned model still beats every other model on ROUGE-L, HHEM and MiniCheck on 
 | `1_data_rag_baselines.ipynb` | Data overview, search quality, and base results for every model |
 | `2_lora_sft_dpo.ipynb` | SFT and DPO training for one small model at a time |
 | `3_final_evaluation.ipynb` | Runs the trained models and builds all tables and charts |
-| `4_extra_checks.ipynb` | The extra checks: a second faithfulness judge, unseen meetings, and a second DPO run |
+| `4_extra_checks.ipynb` | The extra checks: a second faithfulness judge, unseen meetings, a second DPO run, and the metrics left out of the main tables (NDCG, perplexity, entropy) |
 | `report_notes.md` | Changes made during the project and the reason for each, for the report |
 | `runs/` | Every model answer, one jsonl file per run (`<model>_<stage>_<mode>`), with the context it read, its tool calls, time and token counts. `runs/old/` holds the two earlier DPO attempts, described in `report_notes.md`. Notebook 4 writes `runs/unseen/` (unseen meetings), `runs/seed7/` (second DPO run) and `runs/repro/` (the rerun in a fresh install) |
-| `results/` | Result tables (csv), the main chart, saved faithfulness scores (`faith/`, `minicheck/`), training logs and the timing logs (`timings_checks.csv` for notebook 4) |
+| `results/` | Result tables (csv), the main chart, saved faithfulness scores (`faith/`, `minicheck/`), training logs and the timing logs (`timings_checks.csv` for notebook 4). Notebook 4 also writes `retrieval_ndcg.csv` and `likelihood.csv` |
 | `adapters/` | The final LoRA adapters of the 1.7B model after SFT and after DPO, and the second DPO run (`qwen3_17b_dpo_seed7`) |
 | `data/` | The DPO candidates: 4 summaries per DPO question with their faithfulness and ROUGE-L scores |
 
@@ -259,6 +317,7 @@ Times in `results/` were measured on one local GPU. They are only comparable wit
 - Baselines done for every model, SFT done
 - All runs done. In agent mode the tuned 1.7B beats Qwen3-4B, Qwen3-8B and Ministral 3 3B on ROUGE-L and faithfulness (all differences significant), with BERTScore level. See `results/` and `report_notes.md`
 - Extra checks done (notebook 4): the result holds with a second faithfulness judge, on unseen meetings (with a smaller lead) and with a second DPO seed
+- Metrics left out of the main tables measured (notebook 4, section 4): NDCG@k for retrieval, and log-likelihood, perplexity and entropy of the human summaries
 
 Search quality on the 130 test questions with gold spans: MRR 0.648, Hit@8 0.915, Recall@8 0.566.
 

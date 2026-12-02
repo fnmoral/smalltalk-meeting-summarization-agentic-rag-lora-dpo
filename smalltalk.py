@@ -272,6 +272,7 @@ def retrieval_metrics(examples, meetings_by_id, retriever, ks=(1, 3, 5, 10)):
     hits = {k: [] for k in ks}
     recall = {k: [] for k in ks}
     precision = {k: [] for k in ks}
+    ndcg = {k: [] for k in ks}
     rr = []
     for ex in examples:
         if ex['qtype'] != 'specific':
@@ -287,11 +288,15 @@ def retrieval_metrics(examples, meetings_by_id, retriever, ks=(1, 3, 5, 10)):
             hits[k].append(float(any(top)))
             recall[k].append(sum(top) / n_rel)
             precision[k].append(sum(top) / k)
+            # binary relevance: a hit at rank i counts 1 / log2(i + 1), divided by the best possible order
+            ideal = sum(1 / np.log2(i + 2) for i in range(min(k, sum(rel))))
+            ndcg[k].append(sum(r / np.log2(i + 2) for i, r in enumerate(top)) / ideal if ideal else 0.0)
     out = {'n_questions': len(rr), 'MRR': float(np.mean(rr))}
     for k in ks:
         out[f'Hit@{k}'] = float(np.mean(hits[k]))
         out[f'Recall@{k}'] = float(np.mean(recall[k]))
         out[f'Precision@{k}'] = float(np.mean(precision[k]))
+        out[f'NDCG@{k}'] = float(np.mean(ndcg[k]))
     return out
 
 
@@ -581,6 +586,19 @@ class LLM:
         self._count(enc, out)
         return [clean_output(self.tok.decode(o[enc['input_ids'].shape[1]:], skip_special_tokens=True))
                 for o in out]
+
+    def answer_scores(self, messages, answer):
+        # log-probability of each token of a given answer after the prompt, and the entropy of each next-token guess
+        torch = self.torch
+        prompt = self.encode(messages)
+        ans = self.tok(answer, add_special_tokens=False)['input_ids']
+        ids = torch.tensor([prompt + ans], device=self.device)
+        with torch.no_grad():
+            logits = self.model(input_ids=ids, logits_to_keep=len(ans) + 1).logits[0, :-1].float()
+        logp = torch.log_softmax(logits, -1)
+        token_logp = logp.gather(1, torch.tensor(ans, device=self.device)[:, None])[:, 0]
+        entropy = -(logp.exp() * logp).sum(-1)
+        return token_logp.tolist(), entropy.tolist()
 
     def unload(self):
         self.model = None
@@ -1143,6 +1161,19 @@ def tool_decisions(agent_path):
             out.append({'group': group, 'n': len(sub),
                         'tool_use_rate': float(np.mean([len(r['trace']) > 0 for r in sub]))})
     return out
+
+
+def reference_likelihood(llm, rows):
+    """How likely the model finds the human summary after the rag prompt of each row: mean log-likelihood per token,
+    perplexity = exp(-mean log-likelihood) and the mean entropy of its next-token guesses.
+    Only comparable between models with the same tokenizer."""
+    lp, ent = [], []
+    for r in rows:
+        a, b = llm.answer_scores(summary_messages(r['context'], r['query']), r['answer'])
+        lp += a
+        ent += b
+    return {'questions': len(rows), 'tokens': len(lp), 'log_likelihood': float(np.mean(lp)),
+            'perplexity': float(np.exp(-np.mean(lp))), 'entropy': float(np.mean(ent))}
 
 
 def paired_bootstrap(a, b, n=2000, seed=cfg.SEED):

@@ -2,6 +2,26 @@
 
 Newest first. Each entry says what was found, what changed, and the reason.
 
+## 2026-12-02: Metrics left out of the main tables (notebook 4, section 4)
+
+- Question raised: why no log-likelihood, perplexity, entropy or NDCG? Hit, Recall, Precision and MRR were already measured (notebook 1).
+- **NDCG@k** was added to `retrieval_metrics`, with yes/no relevance (a chunk overlaps the gold span or not). Test set: NDCG@3 0.461, @5 0.479, @8 0.522, @10 0.532. It mostly agrees with MRR and Recall. Retrieval is the same for every model, so it explains the evidence available, not the ranking.
+- **Likelihood of the human summaries** after the same rag prompt (the saved contexts of the base 1.7B rag run), Qwen models only, since perplexity per token needs the same tokenizer. 150 test questions, 11,144 tokens:
+
+| Model | Log-likelihood | Perplexity | Entropy |
+|---|---|---|---|
+| Base 1.7B | -5.53 | 252.7 | 0.65 |
+| Qwen3-4B | -4.72 | 112.4 | 0.68 |
+| 1.7B + SFT | -2.27 | 9.7 | 2.27 |
+| 1.7B + SFT + DPO | -2.31 | 10.1 | 1.94 |
+
+- **Findings:**
+  - SFT lowers perplexity about 26x.
+  - DPO raises it slightly while faithfulness goes from 0.654 to 0.879 (rag). This is why perplexity is not used to rank the models.
+  - The 4B predicts the human wording better than the base 1.7B, with the same rag ROUGE-L.
+  - The base models have low entropy and high perplexity: confident in their own wording, which is not the human one.
+- Qwen3-8B was skipped (does not fit). The run took about 7 minutes of GPU time for the four models.
+
 ## 2026-12-02: Extra checks (notebook 4)
 
 Three doubts about the main result, each checked in `4_extra_checks.ipynb`. The main runs and notebook 3 were not changed.

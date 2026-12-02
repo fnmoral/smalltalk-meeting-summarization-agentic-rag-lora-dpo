@@ -11,3 +11,7 @@ answer_rag,qwen3_4b_base_rag,939.4,3.95,334990,2679.9,local GPU,False,2026-12-02
 answer_agent,qwen3_4b_base_agent,1260.9,3.64,362561,2900.5,local GPU,False,2026-12-02T04:46:01
 answer_rag,ministral3_3b_base_rag,942.7,3.71,350321,2382.2,local GPU,False,2026-12-02T05:08:40
 answer_agent,ministral3_3b_base_agent,3509.0,3.64,1303898,8866.5,local GPU,False,2026-12-02T06:07:09
+likelihood,qwen3_17b_base,65.7,1.87,0,0.0,local GPU,False,2026-12-02T15:22:09
+likelihood,qwen3_17b_sft,89.0,2.07,0,0.0,local GPU,False,2026-12-02T15:24:01
+likelihood,qwen3_17b_dpo,90.4,2.07,0,0.0,local GPU,False,2026-12-02T15:25:56
+likelihood,qwen3_4b_base,148.5,3.28,0,0.0,local GPU,False,2026-12-02T15:38:52
