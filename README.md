@@ -49,6 +49,19 @@ flowchart LR
 
 - **SFT (supervised fine-tuning):** the model sees a question, the related chunks, and the summary a person wrote. It learns to write in that style. About a third of the examples are written as agent conversations, so it also learns when to use a tool (see below).
 - **DPO (direct preference optimization):** the trained model writes 4 summaries for the same question, one the way it answers at test time and three with some randomness. Each one is scored on how well it sticks to the chunks, how close it is to the human summary in words and in length, and whether it repeats itself. The best and the worst become a pair, and the model learns to prefer the best one.
+How one DPO pair is built:
+
+```mermaid
+flowchart LR
+    Q[Training question<br>+ 8 chunks] --> M[1.7B + SFT]
+    M --> C1[1 greedy summary]
+    M --> C2[3 sampled summaries]
+    C1 --> R[Score each:<br>faithfulness + ROUGE-L<br>x no repetition x right length]
+    C2 --> R
+    R --> P[Best = chosen<br>worst = rejected]
+    P --> D[DPO training]
+```
+
 - **LoRA:** we do not retrain the whole model. We train a small add-on (an adapter) on top of the model loaded in 4-bit (QLoRA), which is what makes training possible on a laptop GPU.
 
 ## Models
@@ -68,19 +81,32 @@ Every model is loaded in 4-bit and answers the same 150 test questions, so the c
 
 [QMSum](https://github.com/Yale-LILY/QMSum) (Zhong et al., NAACL 2021): 232 meetings with 1,810 questions and human-written answers. The meetings are product design meetings, academic meetings and parliament committee meetings. Many questions also mark which part of the transcript holds the answer. We use those marks, called gold spans, to check if the search finds the right chunks.
 
+## Why each method
+
+| Part | What it does | Why it was chosen |
+|---|---|---|
+| RAG (bge-small + FAISS, 8 chunks of about 200 words) | Gives the model only the parts of the meeting related to the question | A meeting is often over 10,000 tokens, too long for a small model to read well and too heavy for a small GPU. Search cuts the input to about 2,000 tokens. Every model gets the same chunks, so RAG helps all of them equally |
+| Agent (ReAct, 4 tools) | The model may look up more of the meeting before it answers | Search sometimes misses the evidence (the 8 chunks miss the gold span for 8% of the questions that have one, and often hold only part of it). Tools let the model fix that itself. Starting from the same chunks as RAG makes the two modes directly comparable |
+| 4-bit loading (QLoRA) | Stores the model weights in 4 bits instead of 16 | Cuts memory by about 4x, so training and every comparison model fit on one consumer GPU. All models use it, so the comparison stays fair |
+| LoRA (r=16, all linear layers) | Trains a small add-on instead of the whole model | Only 17.4M parameters (about 1%) are trained, so SFT took 33 minutes in under 3.4 GB, and the result is a 35 MB file. Full fine-tuning of 1.7B parameters would not fit on a small GPU |
+| SFT | Learns from question, chunks and human summary | Teaches the task and the style first: short, plain summaries that use only the given text. 30% of the examples teach when to use a tool, since the base model almost never did |
+| DPO | Learns to prefer the better of two of its own summaries | SFT copies human summaries but does not teach what to avoid. DPO trains directly on good vs bad pairs, here faithful vs made-up or repetitive. Unlike RLHF with PPO it needs no separate reward model and no live sampling during training, so it fits on a small GPU |
+| Off-the-shelf bigger models | Qwen3-4B, Ministral 3 3B and Qwen3-8B, not trained | The question is whether a small tailored model can replace a bigger general one, so the bigger models are used the way people would use them |
+
 ## How the results are measured
 
 | Measure | What it tells us |
 |---|---|
-| ROUGE-1/2/L | How many words and phrases match the human summary |
-| BERTScore | How close the meaning is to the human summary |
-| Faithfulness (HHEM) | Is the summary supported by the text the model read? Under 0.5 counts as a hallucination. The `zeroshot` 6,000-token input needs about 8 GB of GPU memory in HHEM, so those runs were scored separately on a 16 GB cloud GPU |
+| ROUGE-1/2/L | How many words and phrases match the human summary. The standard QMSum measure, so results can be compared with the paper |
+| BERTScore | How close the meaning is to the human summary. Catches correct answers written in other words, which ROUGE misses |
+| Faithfulness (HHEM) | Is the summary supported by the text the model read? Under 0.5 counts as a hallucination. ROUGE and BERTScore can be high for a summary that makes things up, so this measures the main risk of a summarizer directly. HHEM is open, small and built for this. The `zeroshot` 6,000-token input needs about 8 GB of GPU memory in HHEM, so those runs were scored separately on a 16 GB cloud GPU |
 | Faithfulness (MiniCheck) | A second, independent faithfulness judge (notebook 4). HHEM is part of the DPO reward, so the model could have learned to please it. MiniCheck was never used in training. Under 0.5 counts as unsupported. Zero-shot is skipped |
-| Hit, Recall, Precision, MRR | Did the search find the chunks that hold the answer? |
-| Loop rate | Share of answers stuck repeating a phrase (under 80% distinct 4-grams) |
-| Tool use rate, format errors | How the agent behaved |
-| Gap closed | `(tuned small - base small) / (bigger model - base small)`. 0 means no progress, 1 means the small model caught up, above 1 means it passed the bigger model |
-| Time | Seconds per answer for every run, and minutes for each training step (SFT data, SFT, DPO candidates, DPO) |
+| Hit, Recall, Precision, MRR | Did the search find the chunks that hold the answer? Separates a search failure from a writing failure |
+| Loop rate | Share of answers stuck repeating a phrase (under 80% distinct 4-grams). Added after SFT made the model loop with greedy decoding |
+| Tool use rate, format errors | How the agent behaved: does it use tools at all, and can it follow the tool format |
+| Gap closed | `(tuned small - base small) / (bigger model - base small)`. 0 means no progress, 1 means the small model caught up, above 1 means it passed the bigger model. One number that answers the project question |
+| 95% paired bootstrap | Is a difference real or luck? Scores between models are often close, so every comparison with the tuned model gets an interval over the same questions |
+| Time | Seconds per answer for every run, and minutes for each training step (SFT data, SFT, DPO candidates, DPO). A small model is only worth it if it is also cheaper, so cost is measured, not assumed |
 | GPU memory | Peak GPU memory of every run and training step |
 | Compute (FLOPs) | Estimated from the tokens each model read and wrote: 2 x parameters x tokens to answer, 6 x for SFT with LoRA, 8 x for DPO |
 
@@ -139,11 +165,22 @@ Agent mode, 150 test questions. Every difference between the tuned 1.7B and the 
 | Qwen3-8B | 0.214 | 0.243 | 0.722 | 0.594 |
 | Ministral 3 3B | 0.152 | 0.073 | 0.293 | 0.365 |
 
-**Cost.** Per answer the tuned 1.7B uses about 7.3 TFLOPs against 17.0 for Qwen3-4B (2.3x less), takes 4.9 s against 6.4 s, and peaks at 2.7 GB of GPU memory against 3.9 GB. Training took about 2.5 hours on one consumer GPU with a 3.4 GB peak, and the adapter is a 47 MB file. In 4-bit the 1.7B weights take about 1 GB, which is in the range of phone-class hardware. This was not tested on a phone.
+**Cost.** In rag mode the tuned 1.7B uses about 7.3 TFLOPs per answer against 17.0 for Qwen3-4B (2.3x less), takes 4.9 s against 6.4 s, and peaks at 2.7 GB of GPU memory against 3.9 GB. In agent mode it still uses about half the compute (10.2 vs 19.4 TFLOPs), but it is slower (9.3 vs 7.9 s), because it calls tools on 23% of questions against 2% for Qwen3-4B, and every tool call is another round of writing. Training took about 2.5 hours on one consumer GPU with a 3.4 GB peak. The adapter file is 35 MB (17.4M trained parameters, about 1% of the model). In 4-bit the 1.7B weights take about 1 GB, which is in the range of phone-class hardware. This was not tested on a phone.
 
 ## Extra checks (notebook 4)
 
 Three checks for the obvious doubts about the main result.
+
+```mermaid
+flowchart TB
+    T[Tuned 1.7B] --> M[Main test: 150 questions<br>ROUGE, BERTScore, HHEM]
+    M --> C1[Second judge<br>MiniCheck]
+    M --> C2[Unseen meetings<br>150 new questions]
+    M --> C3[Second DPO seed<br>+ rerun in a fresh install]
+    C1 --> V[Result holds,<br>smaller lead on unseen meetings]
+    C2 --> V
+    C3 --> V
+```
 
 **1. A second faithfulness judge.** HHEM is part of the DPO reward, so a higher HHEM score could mean the model learned to please HHEM rather than to stay faithful. MiniCheck (Flan-T5-Large, Tang et al. 2024) was never used in training and gives the same ranking. The tuned 1.7B scores 0.738 in agent mode against 0.613 for Qwen3-4B and 0.594 for Qwen3-8B. Its unsupported-answer rate is 21% against 30% and 38%. The two judges agree moderately on single answers (Spearman 0.52 over 1,800 answers), which is expected since they work differently, but they agree on the ranking of the models.
 
@@ -158,7 +195,7 @@ Three checks for the obvious doubts about the main result.
 
 The tuned model still beats every other model on ROUGE-L, HHEM and MiniCheck on the unseen meetings, and every one of those differences is significant. But its lead is smaller: the ROUGE-L gain over the base model drops from +0.043 to +0.025, while the untrained models score about the same on both sets. So part of the test-set gain came from tuning on the test set, and the unseen numbers are the fairer estimate. On BERTScore, Qwen3-4B is ahead in agent mode (0.217 vs 0.200), and the tuned model is ahead in rag mode (0.211 vs 0.204). Qwen3-8B needs a 16 GB GPU, so it was not run on the unseen meetings.
 
-**3. Training luck.** DPO was trained a second time with a different seed (7 instead of 42), from the same SFT adapter and pairs. The second run scores almost the same (agent ROUGE-L 0.238 vs 0.245, HHEM 0.849 vs 0.858, MiniCheck 0.734 vs 0.738), none of these differences are significant, and it still beats Qwen3-4B and Qwen3-8B on every measure in the table. The final adapter was also run again in a fresh install with newer libraries: all 150 answers were identical to the saved ones.
+**3. Training luck.** DPO was trained a second time with a different seed (7 instead of 42), from the same SFT adapter and pairs. The second run scores almost the same (agent ROUGE-L 0.238 vs 0.245, HHEM 0.849 vs 0.858, MiniCheck 0.734 vs 0.738), none of these differences are significant, and it still beats Qwen3-4B and Qwen3-8B on ROUGE-L, HHEM and MiniCheck (all significant). The final adapter was also run again in a fresh install with newer libraries: all 150 answers were identical to the saved ones.
 
 ## Files
 
