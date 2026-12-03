@@ -2,6 +2,14 @@
 
 Newest first. Each entry says what was found, what changed, and the reason.
 
+## 2026-12-02: Runs from three files
+
+- Only three files can be submitted, so the notebook must run from `SmallTalk.ipynb`, `smalltalk.py` and `config.yaml` alone.
+- The library list moved from `requirements.txt` into the first notebook cell (same pinned versions). `requirements.txt` was removed so there is one list.
+- `st.fetch_saved` in the Config cell copies the saved `runs/`, `adapters/`, `data/` and `results/` from the public repo when they are missing (`SAVED_REPO`). Without them every answer and both trainings would run again (many GPU hours, slightly different numbers). Existing files are never overwritten.
+- QMSum was already downloaded by `setup_downloads`.
+- Check: in an empty folder all 139 tracked files arrived (15 s), and a second call skipped.
+
 ## 2026-12-02: One notebook and config.yaml
 
 - The course asks for one Jupyter file, so the four notebooks were merged into `SmallTalk.ipynb`. The saved outputs of every cell were kept.

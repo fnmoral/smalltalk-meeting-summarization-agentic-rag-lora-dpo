@@ -7,6 +7,9 @@
 
 RUN_ON: auto      # local (GPU under 12 GB), colab (T4), server (remote GPU server) or auto to detect
 DOWNLOADS: null   # folder for the dataset and base models, null uses the profile default below
+# saved runs, adapters and scores are copied from here when missing, so finished work is skipped
+# null runs every experiment again (needs a GPU and many hours)
+SAVED_REPO: https://github.com/fnmoral/smalltalk-meeting-summarization-agentic-rag-lora-dpo.git
 
 # per machine: only speed and what fits in memory change, never the experiment itself
 # max_params_b = biggest model (billions of parameters) this GPU runs, bigger ones are skipped

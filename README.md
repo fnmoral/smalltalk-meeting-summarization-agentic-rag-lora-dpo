@@ -260,7 +260,6 @@ The tuned model still beats every other model on ROUGE-L, HHEM and MiniCheck on 
 | File | What it does |
 |---|---|
 | `config.yaml` | Every setting in one place: models, hyperparameters, prompts, and where to run |
-| `requirements.txt` | The libraries to install |
 | `smalltalk.py` | All the functions the notebook calls, in the same order as the notebook: setup, data, retrieval, agent, models, running experiments, SFT, DPO, metrics, cost, analysis. It also reads `config.yaml` |
 | `SmallTalk.ipynb` | The whole project in one notebook: 1 data, 2 retrieval, 3 agent tools, 4 baselines, 5 LoRA SFT, 6 DPO, 7 evaluation, 8 extra checks (second faithfulness judge, unseen meetings, second DPO run, NDCG and perplexity), 9 findings |
 | `report_notes.md` | Changes made during the project and the reason for each, for the report |
@@ -271,7 +270,7 @@ The tuned model still beats every other model on ROUGE-L, HHEM and MiniCheck on 
 
 ## How to run
 
-Open `SmallTalk.ipynb` and run the Setup cells, then the sections in order. The first cell installs the libraries with `pip install -r requirements.txt`. Each section can also run on its own after Setup (sections 5 and 6 also need the first cell of section 5), which helps when a cloud session disconnects. Sections 5 and 6 tune one small model; change `MODEL_KEY` in `config.yaml` to tune another. Section 8 takes about 7 hours on a small GPU. `CHECK_PARTS` in `config.yaml`, or the `SMALLTALK_PARTS` environment variable (`seed`, `unseen_small`, `unseen_big`, `likelihood`), splits it into shorter sessions.
+Open `SmallTalk.ipynb` and run the Setup cells, then the sections in order. The first cell installs the libraries (pinned versions listed in that cell). The Config cell downloads QMSum, and copies the saved runs, adapters and scores from this repo if they are missing (`SAVED_REPO` in `config.yaml`, `null` to redo everything). So the notebook, `smalltalk.py` and `config.yaml` are the only files needed to run it. Each section can also run on its own after Setup (sections 5 and 6 also need the first cell of section 5), which helps when a cloud session disconnects. Sections 5 and 6 tune one small model; change `MODEL_KEY` in `config.yaml` to tune another. Section 8 takes about 7 hours on a small GPU. `CHECK_PARTS` in `config.yaml`, or the `SMALLTALK_PARTS` environment variable (`seed`, `unseen_small`, `unseen_big`, `likelihood`), splits it into shorter sessions.
 
 To change a setting, edit `config.yaml`, save it, and run the Config cell of the notebook again. The functions live in `smalltalk.py` so the notebook shows the steps and results without long helper code, and the settings live in `config.yaml` so they can be changed without touching code. Write small numbers with a dot (`2.0e-4`, not `2e-4`), otherwise YAML reads them as text.
 
@@ -288,13 +287,13 @@ Nothing is downloaded twice. The dataset and the base models go into one downloa
 
 The setting only changes speed and what fits in memory. It never changes an experiment setting, so results from different machines can be combined.
 
-On Colab, put `smalltalk.py`, `config.yaml` and `requirements.txt` in `MyDrive/smalltalk/`. Results are saved there one line at a time, so after a disconnect you can run the same cell again and it continues where it stopped.
+On Colab, put `smalltalk.py` and `config.yaml` in `MyDrive/smalltalk/`. Results are saved there one line at a time, so after a disconnect you can run the same cell again and it continues where it stopped.
 
 ## Running it from this repo on another machine
 
 Everything needed is in the repo except the dataset and the base models, which the notebook downloads on its own.
 
-1. Clone the repo. On Linux or WSL (native Windows Python does not handle 4-bit loading well), make a Python 3.12 environment and run `pip install -r requirements.txt`.
+1. Clone the repo. On Linux or WSL (native Windows Python does not handle 4-bit loading well), make a Python 3.12 environment with Jupyter. The first notebook cell installs the other libraries.
 2. Run `SmallTalk.ipynb` from the top. It skips work that is already done:
    - **Answers:** a run whose file in `runs/` already has all 150 answers is skipped.
    - **Training:** if the adapter is in `adapters/`, training is skipped.
@@ -318,4 +317,4 @@ Times in `results/` were measured on one local GPU. They are only comparable wit
 
 Search quality on the 130 test questions with gold spans: MRR 0.648, Hit@8 0.915, Recall@8 0.566.
 
-Locally, run the notebook from WSL (Linux) in a Python environment with `requirements.txt` installed. Native Windows Python does not support `bitsandbytes` 4-bit loading well.
+Locally, run the notebook from WSL (Linux) in a Python 3.12 environment with Jupyter. Native Windows Python does not support `bitsandbytes` 4-bit loading well.

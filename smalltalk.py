@@ -38,6 +38,28 @@ MODEL_DIR = None                         # models folder, set by setup_downloads
 
 # 1. Setup: seed, GPU memory, downloads, machine profile
 
+def fetch_saved(repo, folders=('runs', 'adapters', 'data', 'results')):
+    """Copies the saved answers, adapters and scores from the project repo, so finished work is skipped.
+    Files already in the working folder are kept."""
+    import subprocess
+    import tempfile
+    if not repo or all(Path(f).is_dir() and any(Path(f).iterdir()) for f in folders):
+        return
+    print('Getting saved runs, adapters and scores from', repo)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        subprocess.run(['git', 'clone', '-q', '--depth', '1', '--filter=blob:none', '--sparse', repo, tmp], check=True)
+        subprocess.run(['git', '-C', tmp, 'sparse-checkout', 'set', *folders], check=True)
+        copied = 0
+        for f in folders:
+            for src in (Path(tmp) / f).rglob('*'):
+                dst = src.relative_to(tmp)
+                if src.is_file() and not dst.exists():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+                    copied += 1
+    print(f'{copied} files copied')
+
+
 def set_seed(seed=cfg.SEED):
     import torch
     random.seed(seed)
