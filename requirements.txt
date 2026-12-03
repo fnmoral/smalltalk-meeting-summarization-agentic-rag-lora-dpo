@@ -16,4 +16,5 @@ mistral-common
 pandas
 matplotlib
 tqdm
+pyyaml
 ipykernel

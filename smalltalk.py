@@ -1,25 +1,42 @@
-"""SmallTalk: shared code for data, RAG, tools, agent, models and metrics.
+"""SmallTalk: shared code for SmallTalk.ipynb (imported as st).
 
-Imported by the three notebooks so the same pipeline is used everywhere.
-All settings and prompts are in config.py.
+Sections follow the notebook: 1 setup, 2 data, 3 retrieval (RAG), 4 agent, 5 models, 6 running experiments,
+7 LoRA SFT, 8 DPO, 9 metrics, 10 cost, 11 analysis. All settings and prompts are in config.yaml.
 """
 import gc
+import glob
 import json
+import os
 import random
 import re
+import shutil
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
+import yaml
 
-import config as cfg
+
+def load_config(path=None):
+    """Settings from config.yaml (next to this file), plus the values built from them."""
+    with open(path or Path(__file__).with_name('config.yaml'), encoding='utf-8') as f:
+        c = yaml.safe_load(f)
+    c['SFT_DIR'] = f"adapters/{c['MODEL_KEY']}_sft"
+    c['DPO_DIR'] = f"adapters/{c['MODEL_KEY']}_dpo"
+    c['PAIRS_PATH'] = f"data/{c['MODEL_KEY']}_dpo_candidates.jsonl"   # DPO candidates with their scores
+    if os.environ.get('SMALLTALK_PARTS'):   # splits the long extra-check runs into several sessions
+        c['CHECK_PARTS'] = os.environ['SMALLTALK_PARTS'].split(',')
+    return c
+
+
+cfg = SimpleNamespace(**load_config())   # read again by importlib.reload(st)
 
 DATA_DIR = Path('QMSum/data/ALL/jsonl')  # replaced by setup_downloads
 MODEL_DIR = None                         # models folder, set by setup_downloads
 
-NOISE = re.compile(r'\{(disfmarker|vocalsound|gap|pause|comment|nonvocalsound)\}')
-THINK = re.compile(r'<think>.*?</think>', re.DOTALL)
 
+# 1. Setup: seed, GPU memory, downloads, machine profile
 
 def set_seed(seed=cfg.SEED):
     import torch
@@ -47,67 +64,11 @@ def gpu_name():
     return torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'cpu'
 
 
-TIMING_FIELDS = ['step', 'model', 'seconds', 'peak_gb', 'tokens', 'tflops', 'gpu', 'stopped', 'when']
-
-# estimated FLOPs per token per parameter (Kaplan et al. 2020): a forward pass is 2, SFT with LoRA is 6
-# (forward, gradients through the frozen base, and the forward repeated by gradient checkpointing),
-# DPO is 8 (the same plus a forward pass of the frozen reference model)
-FLOPS_PER_PARAM = {'answer': 2, 'sft': 6, 'dpo': 8}
-
-
-def flops_per_token(key, kind):
-    # 4-bit loading does not change this, the GPU computes in 16-bit
-    return FLOPS_PER_PARAM[kind] * cfg.PARAMS_B.get(key, 0) * 1e9
-
-
-def log_time(step, model, seconds, peak_gb, tokens=0, tflops=0.0, stopped=False, path='results/timings.csv'):
-    """Adds one timed step to a csv. Time, memory and compute are reported next to the quality scores."""
-    import csv
-    import datetime
-    new = not Path(path).exists()
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    with open(path, 'a', newline='', encoding='utf-8') as f:
-        w = csv.DictWriter(f, fieldnames=TIMING_FIELDS)
-        if new:
-            w.writeheader()
-        w.writerow({'step': step, 'model': model, 'seconds': round(seconds, 1), 'peak_gb': round(peak_gb, 2),
-                    'tokens': int(tokens), 'tflops': round(tflops, 1), 'gpu': gpu_name(), 'stopped': stopped,
-                    'when': datetime.datetime.now().isoformat(timespec='seconds')})
-
-
-class Timer:
-    """Times a step (for example SFT training) with its peak GPU memory and logs it with log_time.
-    Set .tokens and .flops_per_token inside the block to log the estimated compute too.
-    A step stopped by an error is still logged and marked as stopped, so resumed steps can be added up."""
-
-    def __init__(self, step, model, path='results/timings.csv'):
-        self.step, self.model, self.path = step, model, path
-        self.tokens, self.flops_per_token = 0, 0.0
-
-    def __enter__(self):
-        import torch
-        if torch.cuda.is_available():
-            torch.cuda.reset_peak_memory_stats()
-        self.start = time.time()
-        return self
-
-    def __exit__(self, kind, err, tb):
-        import torch
-        peak = torch.cuda.max_memory_allocated() / 2**30 if torch.cuda.is_available() else 0.0
-        seconds = time.time() - self.start
-        tflops = self.tokens * self.flops_per_token / 1e12
-        log_time(self.step, self.model, seconds, peak, self.tokens, tflops, stopped=kind is not None, path=self.path)
-        print(f'{self.step} ({self.model}): {seconds / 60:.1f} min, peak GPU memory {peak:.1f} GB'
-              + (f', {self.tokens:,} tokens, about {tflops:,.0f} TFLOPs' if self.tokens else ''))
-        return False
-
-
 def setup_downloads(path):
     """One folder for everything that is downloaded: the dataset (QMSum/) and the Hugging Face models (models/).
     What is already there is reused, what is missing is downloaded."""
     global DATA_DIR, MODEL_DIR
     import os
-    import shutil
     import subprocess
     import sys
     root = Path(path).expanduser().resolve()
@@ -134,11 +95,6 @@ def setup_downloads(path):
     return root
 
 
-def has_adapter(path):
-    # a saved LoRA adapter folder always holds this file
-    return (Path(path) / 'adapter_config.json').exists()
-
-
 def run_profile(run_on='auto'):
     # 'auto' picks colab inside Colab, otherwise server or local by GPU memory
     import sys
@@ -157,7 +113,19 @@ def fits(key, profile):
     return cfg.PARAMS_B.get(key, 0) <= profile['max_params_b']
 
 
-# Data
+def model_id(key):
+    return {**cfg.SMALL_MODELS, **cfg.BIG_MODELS}[key]
+
+
+def has_adapter(path):
+    # a saved LoRA adapter folder always holds this file
+    return (Path(path) / 'adapter_config.json').exists()
+
+
+# 2. Data: QMSum
+
+NOISE = re.compile(r'\{(disfmarker|vocalsound|gap|pause|comment|nonvocalsound)\}')
+
 
 def clean_text(text):
     # remove transcription tags like {disfmarker} and fix spacing before punctuation
@@ -194,6 +162,33 @@ def build_examples(meetings):
     return rows
 
 
+def test_subset(examples, n=None, seed=cfg.SEED):
+    """Fixed random subset (same for every run) that keeps the general/specific mix."""
+    if n is None or n >= len(examples):
+        return examples
+    rng = random.Random(seed)
+    general = [e for e in examples if e['qtype'] == 'general']
+    specific = [e for e in examples if e['qtype'] == 'specific']
+    n_gen = round(n * len(general) / len(examples))
+    return rng.sample(general, n_gen) + rng.sample(specific, n - n_gen)
+
+
+def unseen_subset(val_meetings, n=cfg.N_TEST, seed=cfg.SEED, n_watched=cfg.N_VAL):
+    """Questions from meetings that no step of the project looked at. They come from QMSum's validation split,
+    minus every meeting holding one of the N_VAL questions used to watch the SFT loss (section 5).
+    Same size and general/specific mix as the test set."""
+    examples = build_examples(val_meetings)
+    watched = {e['meeting_id'] for e in examples[:n_watched]}
+    return test_subset([e for e in examples if e['meeting_id'] not in watched], n, seed)
+
+
+def split_train(train_meetings, n_dpo=cfg.N_DPO, seed=cfg.SEED):
+    # n_dpo train questions are kept aside for DPO only, so SFT and DPO never train on the same questions
+    examples = build_examples(train_meetings)
+    random.Random(seed).shuffle(examples)
+    return examples[n_dpo:], examples[:n_dpo]   # sft, dpo
+
+
 def turns_to_text(turns):
     return '\n'.join(f"{t['speaker']}: {t['text']}" for t in turns if t['text'])
 
@@ -202,7 +197,7 @@ def overlaps(start, end, spans):
     return any(start <= b and a <= end for a, b in spans)
 
 
-# Chunking and retrieval (LangChain + FAISS)
+# 3. Retrieval (RAG): chunking, FAISS index, prompt context
 
 def split_turns(turns, piece_words=cfg.PIECE_WORDS):
     # long turns (common in committee meetings) are cut into pieces, each piece keeps its turn index
@@ -267,39 +262,6 @@ class Retriever:
         return self.search(m, query, k=len(self.chunks[m['id']]))
 
 
-def retrieval_metrics(examples, meetings_by_id, retriever, ks=(1, 3, 5, 10)):
-    # only specific questions have gold spans
-    hits = {k: [] for k in ks}
-    recall = {k: [] for k in ks}
-    precision = {k: [] for k in ks}
-    ndcg = {k: [] for k in ks}
-    rr = []
-    for ex in examples:
-        if ex['qtype'] != 'specific':
-            continue
-        m = meetings_by_id[ex['meeting_id']]
-        ranked = retriever.rank_all(m, ex['query'])
-        rel = [overlaps(d.metadata['start'], d.metadata['end'], ex['spans']) for d in ranked]
-        n_rel = max(sum(rel), 1)
-        first = next((i for i, r in enumerate(rel) if r), None)
-        rr.append(0.0 if first is None else 1.0 / (first + 1))
-        for k in ks:
-            top = rel[:k]
-            hits[k].append(float(any(top)))
-            recall[k].append(sum(top) / n_rel)
-            precision[k].append(sum(top) / k)
-            # binary relevance: a hit at rank i counts 1 / log2(i + 1), divided by the best possible order
-            ideal = sum(1 / np.log2(i + 2) for i in range(min(k, sum(rel))))
-            ndcg[k].append(sum(r / np.log2(i + 2) for i, r in enumerate(top)) / ideal if ideal else 0.0)
-    out = {'n_questions': len(rr), 'MRR': float(np.mean(rr))}
-    for k in ks:
-        out[f'Hit@{k}'] = float(np.mean(hits[k]))
-        out[f'Recall@{k}'] = float(np.mean(recall[k]))
-        out[f'Precision@{k}'] = float(np.mean(precision[k]))
-        out[f'NDCG@{k}'] = float(np.mean(ndcg[k]))
-    return out
-
-
 def unique(docs):
     seen, out = set(), []
     for d in docs:
@@ -336,14 +298,28 @@ def rag_context(m, ex, retriever, k=cfg.K, add_gold=False):
     return format_docs(docs), docs
 
 
-# Prompts (the prompt text is in config.py)
+def n_tokens(tok, text):
+    return len(tok(text, add_special_tokens=False)['input_ids'])
+
+
+def fit_docs(tok, docs, budget):
+    # adds chunks in priority order until the token budget is full, then puts them back in meeting order
+    keep, used = [], 0
+    for d in docs:
+        size = n_tokens(tok, format_docs([d])) + 2
+        if used + size <= budget:
+            keep.append(d)
+            used += size
+    return sort_by_position(keep)
+
 
 def summary_messages(context, query, label='Transcript excerpts'):
+    # zeroshot and rag prompt (the prompt text is in config.yaml)
     return [{'role': 'system', 'content': cfg.SUMMARY_SYSTEM},
             {'role': 'user', 'content': f'{label}:\n{context}\n\nQuestion: {query}'}]
 
 
-# Tools (LangChain) for the agent
+# 4. Agent: LangChain tools and a hand-written ReAct loop (works with small models)
 
 def make_tools(m, retriever, max_chars=cfg.TOOL_MAX_CHARS, seen=None):
     from langchain_core.tools import tool
@@ -405,8 +381,6 @@ def word_overlap(a, b):
     return len(wa & wb) / (len(wa) + 1e-9)
 
 
-# Agent (ReAct loop written by hand so it also works with small models)
-
 # the input runs to the closing bracket at the end of the line, so brackets inside the input are kept
 ACTION_RE = re.compile(r'Action\s*:\s*([A-Za-z_]+)\s*(?:\[([^\n]*?)\]|\(([^\n]*?)\))[ \t]*(?=\n|$)')
 ACTION_LOOSE = re.compile(r'Action\s*:\s*([A-Za-z_]+)\s*[\[\(](.*?)[\]\)]', re.DOTALL)  # fallback for messy output
@@ -465,11 +439,35 @@ def run_agent(llm, m, ex, retriever, k=cfg.K, max_steps=cfg.AGENT_MAX_STEPS, max
             'format_errors': format_errors, 'start_hit': start_hit}
 
 
-# Models
+# 5. Models: loading in 4-bit and generating
+
+THINK = re.compile(r'<think>.*?</think>', re.DOTALL)
+
 
 def compute_dtype():
     import torch
     return torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16
+
+
+def use_bf16():
+    # T4 has no bf16, so fp16 is used there
+    import torch
+    return torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+
+
+def load_4bit(model_id, adapter=None):
+    """4-bit base model for QLoRA training, optionally with a LoRA adapter that keeps training."""
+    import torch
+    from transformers import AutoModelForCausalLM, BitsAndBytesConfig
+    dtype = torch.bfloat16 if use_bf16() else torch.float16
+    q = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type='nf4', bnb_4bit_use_double_quant=True,
+                           bnb_4bit_compute_dtype=dtype)
+    model = AutoModelForCausalLM.from_pretrained(model_id, quantization_config=q, device_map='auto', cache_dir=MODEL_DIR,
+                                                 dtype=dtype)
+    if adapter:
+        from peft import PeftModel
+        model = PeftModel.from_pretrained(model, adapter, is_trainable=True)
+    return model
 
 
 class LLM:
@@ -665,7 +663,7 @@ def clean_output(text):
     return text.replace('<think>', '').replace('</think>', '').strip()
 
 
-# Running experiments (results are saved line by line so a Colab disconnect does not lose work)
+# 6. Running experiments (answers are saved line by line, so a disconnect does not lose work)
 
 def done_keys(path):
     if not Path(path).exists():
@@ -677,6 +675,10 @@ def count_todo(path, examples):
     """Questions in examples that have no saved answer in path yet."""
     done = done_keys(path)
     return sum((ex['meeting_id'], ex['query']) not in done for ex in examples)
+
+
+def finished(paths, examples):
+    return all(Path(p).exists() and not count_todo(p, examples) for p in paths)
 
 
 def append_jsonl(path, row):
@@ -700,6 +702,12 @@ def read_jsonl(path):
             except json.JSONDecodeError:
                 pass
     return rows
+
+
+def parse_run_name(name):
+    # runs are saved as <model_key>_<stage>_<mode>, for example qwen3_17b_dpo_agent
+    key, stage, mode = name.rsplit('_', 2)
+    return key, stage, mode
 
 
 def run_experiment(llm, mode, examples, meetings_by_id, retriever, out_path, k=cfg.K,
@@ -765,6 +773,40 @@ def _answer(llm, mode, todo, meetings_by_id, retriever, out_path, k, zeroshot_to
             append_jsonl(out_path, {**ex, 'pred': pred, 'context': ctx, 'mode': mode, **c})
 
 
+def run_model(key, stage, modes, examples, meetings_by_id, retriever, profile, out_dir='runs', adapter=None,
+              k=cfg.K, timings='results/timings.csv', run=True):
+    """Answers the examples in each mode with one model, saved to <out_dir>/<key>_<stage>_<mode>.jsonl.
+    The model is loaded only if a run still has questions left, and an unfinished run continues.
+    Stages other than 'base' use adapters/<key>_<stage> unless adapter is given. run=False skips new work."""
+    if not fits(key, profile):
+        print(f'{key}_{stage}: skipped, it needs a bigger GPU than this profile allows')
+        return
+    if adapter is None and stage != 'base':
+        adapter = f'adapters/{key}_{stage}'
+    paths = {mode: f'{out_dir}/{key}_{stage}_{mode}.jsonl' for mode in modes}
+    todo = [mode for mode, p in paths.items() if count_todo(p, examples)]
+    if not todo:
+        print(f'{key}_{stage} {list(modes)}: finished, skipped')
+        return
+    if not run:
+        print(f'{key}_{stage}: skipped in this session')
+        return
+    if adapter and not has_adapter(adapter):
+        print('Skipping, no adapter yet:', adapter)
+        return
+    llm = LLM(model_id(key), adapter=adapter, load_4bit=cfg.LOAD_4BIT)
+    for mode in todo:
+        run_experiment(llm, mode, examples, meetings_by_id, retriever, paths[mode], k=k,
+                       batch_size=profile['batch_size'], timings=timings)
+    llm.unload()
+
+
+def progress(examples, pattern='runs/*.jsonl'):
+    for p in sorted(glob.glob(pattern)):
+        left = count_todo(p, examples)
+        print(f'{p}: {len(examples) - left} / {len(examples)}', '' if left else 'done')
+
+
 def has_timing(path):
     rows = read_jsonl(path) if Path(path).exists() else []
     return bool(rows) and 'seconds' in rows[0]
@@ -775,48 +817,7 @@ def time_sample(examples, n=cfg.TIME_SAMPLE):
     return examples[::max(len(examples) // n, 1)][:n]
 
 
-def test_subset(examples, n=None, seed=cfg.SEED):
-    """Fixed random subset (same for every run) that keeps the general/specific mix."""
-    if n is None or n >= len(examples):
-        return examples
-    rng = random.Random(seed)
-    general = [e for e in examples if e['qtype'] == 'general']
-    specific = [e for e in examples if e['qtype'] == 'specific']
-    n_gen = round(n * len(general) / len(examples))
-    return rng.sample(general, n_gen) + rng.sample(specific, n - n_gen)
-
-
-def unseen_subset(val_meetings, n=cfg.N_TEST, seed=cfg.SEED, n_watched=cfg.N_VAL):
-    """Questions from meetings that no step of the project looked at. They come from QMSum's validation split,
-    minus every meeting holding one of the N_VAL questions used to watch the SFT loss (notebook 2).
-    Same size and general/specific mix as the test set."""
-    examples = build_examples(val_meetings)
-    watched = {e['meeting_id'] for e in examples[:n_watched]}
-    return test_subset([e for e in examples if e['meeting_id'] not in watched], n, seed)
-
-
-def parse_run_name(name):
-    # runs are saved as <model_key>_<stage>_<mode>, for example qwen3_17b_dpo_agent
-    key, stage, mode = name.rsplit('_', 2)
-    return key, stage, mode
-
-
-# Training data
-
-def n_tokens(tok, text):
-    return len(tok(text, add_special_tokens=False)['input_ids'])
-
-
-def fit_docs(tok, docs, budget):
-    # adds chunks in priority order until the token budget is full, then puts them back in meeting order
-    keep, used = [], 0
-    for d in docs:
-        size = n_tokens(tok, format_docs([d])) + 2
-        if used + size <= budget:
-            keep.append(d)
-            used += size
-    return sort_by_position(keep)
-
+# 7. LoRA SFT: training data and training
 
 def sft_rows(examples, meetings_by_id, retriever, tok, k=cfg.K, max_length=cfg.MAX_LEN):
     """Prompt-completion rows for TRL. Chunks are added by priority (gold evidence first) until the
@@ -888,6 +889,37 @@ def agent_sft_rows(examples, meetings_by_id, retriever, tok, k=cfg.K, max_length
     return rows
 
 
+def make_sft_dataset(examples, meetings_by_id, retriever, tok, k=cfg.K, max_length=cfg.MAX_LEN,
+                     agent_share=cfg.AGENT_SFT_SHARE, seed=cfg.SEED):
+    # agent_share of the questions in the agent format, the rest in the plain rag format
+    from datasets import Dataset
+    n_agent = round(agent_share * len(examples))
+    rows = (agent_sft_rows(examples[:n_agent], meetings_by_id, retriever, tok, k=k, max_length=max_length)
+            + sft_rows(examples[n_agent:], meetings_by_id, retriever, tok, k=k, max_length=max_length))
+    random.Random(seed).shuffle(rows)
+    return Dataset.from_list(rows)
+
+
+def sft_config(out_dir, **kw):
+    # SFT holds the hyperparameters from config.yaml, kw overrides them
+    from trl import SFTConfig
+    bf16 = use_bf16()
+    base = dict(output_dir=out_dir, max_length=cfg.MAX_LEN, bf16=bf16, fp16=not bf16, report_to='none', **cfg.SFT)
+    base.update(kw)
+    return SFTConfig(**base)
+
+
+def lora_config():
+    from peft import LoraConfig
+    return LoraConfig(task_type='CAUSAL_LM', **cfg.LORA)
+
+
+def last_checkpoint(out_dir, retrain=False):
+    # newest checkpoint saved before a disconnect, None to start fresh
+    ckpts = glob.glob(f'{out_dir}/checkpoint-*')
+    return max(ckpts, key=lambda p: int(p.rsplit('-', 1)[1])) if ckpts and not retrain else None
+
+
 def train_tokens(dataset, epochs=1):
     """Tokens a trainer reads in its tokenized dataset, for the FLOPs estimate."""
     # SFT rows hold input_ids, DPO rows hold prompt_ids, chosen_ids and rejected_ids (TRL 1.18)
@@ -898,6 +930,69 @@ def train_tokens(dataset, epochs=1):
             n += sum(len(x) for x in dataset[c])
     return int(n * epochs)
 
+
+def _train(trainer, ckpt, step, key, kind, epochs, out_dir, timings):
+    # shared by SFT and DPO: time, peak GPU memory and estimated FLOPs go to the timings csv, one line per session
+    import pandas as pd
+    with Timer(step, key, path=timings) as timer:
+        timer.flops_per_token = flops_per_token(key, kind)
+        trainer.train(resume_from_checkpoint=ckpt)
+        done = 1 - (int(ckpt.rsplit('-', 1)[1]) if ckpt else 0) / trainer.state.max_steps   # share trained in this session
+        timer.tokens = train_tokens(trainer.train_dataset, epochs) * done
+    trainer.save_model(out_dir)
+    pd.DataFrame(trainer.state.log_history).to_csv(f'results/{Path(out_dir).name}_log.csv', index=False)
+
+
+def smoke_test(model_id, train_data, tok, steps=cfg.SMOKE_STEPS, n=16):
+    # the longest examples need the most memory, so if they fit the full run fits too
+    import torch
+    from trl import SFTTrainer
+    size = lambda r: sum(len(msg['content']) for msg in r['prompt'] + r['completion'])
+    longest = sorted(range(len(train_data)), key=lambda i: -size(train_data[i]))[:n]
+    model = load_4bit(model_id)
+    trainer = SFTTrainer(model=model, args=sft_config('tmp_smoke', max_steps=steps, logging_steps=1, save_strategy='no'),
+                         train_dataset=train_data.select(longest), processing_class=tok, peft_config=lora_config())
+    trainer.train()
+    print(f'Smoke test passed for {model_id}, peak GPU memory {torch.cuda.max_memory_allocated() / 2**30:.1f} GB')
+    del trainer, model
+    free_memory()
+
+
+def train_sft(model_id, train_data, val_data, tok, out_dir, key, retrain=False, timings='results/timings.csv'):
+    """QLoRA SFT. Continues from the newest checkpoint in <out_dir>_ckpt, saves the adapter in out_dir
+    and the training log in results/<adapter name>_log.csv."""
+    from trl import SFTTrainer
+    ckpt = last_checkpoint(out_dir + '_ckpt', retrain)
+    print('SFT starts from', ckpt or 'the beginning')
+    model = load_4bit(model_id)
+    trainer = SFTTrainer(model=model, args=sft_config(out_dir + '_ckpt', eval_strategy='steps', eval_steps=cfg.SFT_EVAL_STEPS),
+                         train_dataset=train_data, eval_dataset=val_data, processing_class=tok, peft_config=lora_config())
+    _train(trainer, ckpt, 'sft_train', key, 'sft', cfg.SFT['num_train_epochs'], out_dir, timings)
+    del trainer, model
+    free_memory()
+
+
+def plot_log(path, cols, title):
+    import matplotlib.pyplot as plt
+    import pandas as pd
+    if not Path(path).exists():
+        print('No training log yet:', path)
+        return
+    log = pd.read_csv(path)
+    cols = [c for c in cols if c in log]
+    fig, axes = plt.subplots(1, len(cols), figsize=(5 * len(cols), 3.5), squeeze=False)
+    for ax, c in zip(axes[0], cols):
+        d = log.dropna(subset=[c])
+        ax.plot(d['step'], d[c], color='#eb6834' if c.startswith('eval') else '#2a78d6', lw=2, marker='o', ms=4)
+        ax.set(title=c, xlabel='Step')
+        ax.grid(alpha=0.3)
+        ax.spines[['top', 'right']].set_visible(False)
+    fig.suptitle(title)
+    plt.tight_layout()
+    plt.show()
+
+
+# 8. DPO: candidates, reward, pairs and training
 
 def distinct_share(text, n=4):
     # share of word n-grams that are unique: about 1 for normal text, low for an answer stuck in a loop
@@ -925,6 +1020,35 @@ def rescore_candidates(row, answer):
     return [candidate_reward(c, a, b, answer) for c, a, b in zip(row['candidates'], row['faith'], row['rougeL'])]
 
 
+def make_dpo_candidates(model_id, adapter, examples, meetings_by_id, retriever, path, key, k=cfg.K):
+    """The SFT model writes DPO_CANDIDATES summaries per question (DPO_GREEDY greedy, the rest sampled),
+    each scored with candidate_reward. One line per question is added to path, so the loop can resume."""
+    from tqdm.auto import tqdm
+    llm = LLM(model_id, adapter=adapter, load_4bit=cfg.LOAD_4BIT)
+    faith = Faithfulness()
+    # the same retrieved chunks as rag mode, cut to fit MAX_LEN with the answer so DPO never cuts an answer
+    budget = cfg.MAX_LEN - cfg.DPO_MAX_NEW_TOKENS - cfg.PROMPT_RESERVE
+    with Timer('dpo_candidates', key) as timer:
+        timer.flops_per_token = flops_per_token(key, 'answer')
+        try:
+            for ex in tqdm(examples):
+                m = meetings_by_id[ex['meeting_id']]
+                ctx = format_docs(fit_docs(llm.tok, ranked_docs(m, ex, retriever, k=k), budget))
+                prompt = summary_messages(ctx, ex['query'])
+                cands = [llm.chat(prompt, max_new_tokens=cfg.DPO_MAX_NEW_TOKENS) for _ in range(cfg.DPO_GREEDY)]
+                sampled = llm.chat(prompt, temperature=cfg.DPO_TEMPERATURE, n=cfg.DPO_CANDIDATES - cfg.DPO_GREEDY,
+                                   max_new_tokens=cfg.DPO_MAX_NEW_TOKENS)
+                cands += sampled if isinstance(sampled, list) else [sampled]
+                scores, f, r = score_candidates(cands, ctx, ex['answer'], faith)
+                append_jsonl(path, {'meeting_id': ex['meeting_id'], 'query': ex['query'], 'prompt': prompt,
+                                    'candidates': cands, 'greedy': cfg.DPO_GREEDY, 'scores': scores, 'faith': f, 'rougeL': r})
+        finally:
+            timer.tokens = llm.tokens_in + llm.tokens_out
+    llm.unload()
+    del faith
+    free_memory()
+
+
 def best_worst_pair(row, min_gap=cfg.DPO_MIN_GAP):
     s = row['scores']
     i, j = int(np.argmax(s)), int(np.argmin(s))
@@ -936,7 +1060,42 @@ def best_worst_pair(row, min_gap=cfg.DPO_MIN_GAP):
             'gap': s[i] - s[j]}
 
 
-# Metrics
+def dpo_pairs(cand_rows, dpo_examples):
+    # rewards are recomputed from the saved faithfulness and ROUGE-L, so a change to the reward needs no new candidates
+    answers = {(e['meeting_id'], e['query']): e['answer'] for e in dpo_examples}
+    for r in cand_rows:
+        r['scores'] = rescore_candidates(r, answers[(r['meeting_id'], r['query'])])
+    return [p for p in (best_worst_pair(r) for r in cand_rows) if p]
+
+
+def dpo_dataset(pairs):
+    # 10% of the pairs are held out to watch the DPO rewards
+    from datasets import Dataset
+    rows = [{k: p[k] for k in ['prompt', 'chosen', 'rejected']} for p in pairs]
+    return Dataset.from_list(rows).train_test_split(0.1, seed=42)
+
+
+def train_dpo(model_id, sft_dir, out_dir, dpo_data, tok, key, retrain=False, seed=None, step='dpo_train',
+              timings='results/timings.csv'):
+    """DPO on top of the SFT adapter, which keeps training. TRL keeps a frozen copy of it as the reference model.
+    Continues from the newest checkpoint in <out_dir>_ckpt, saves the adapter in out_dir and the log in results/."""
+    from trl import DPOConfig, DPOTrainer
+    ckpt = last_checkpoint(out_dir + '_ckpt', retrain)
+    print('DPO starts from', ckpt or 'the beginning')
+    model = load_4bit(model_id, adapter=sft_dir)
+    bf16 = use_bf16()
+    # DPO holds the hyperparameters from config.yaml, seed only changes for the second-seed check
+    args = DPOConfig(output_dir=out_dir + '_ckpt', max_length=cfg.MAX_LEN, bf16=bf16, fp16=not bf16,
+                     eval_strategy='steps', report_to='none', **({} if seed is None else {'seed': seed}), **cfg.DPO)
+    trainer = DPOTrainer(model=model, args=args, train_dataset=dpo_data['train'], eval_dataset=dpo_data['test'],
+                         processing_class=tok)
+    _train(trainer, ckpt, step, key, 'dpo', cfg.DPO['num_train_epochs'], out_dir, timings)
+    shutil.rmtree(f'{out_dir}/ref', ignore_errors=True)   # frozen copy of the SFT adapter, already in adapters/
+    del trainer, model
+    free_memory()
+
+
+# 9. Metrics: ROUGE, BERTScore, faithfulness judges, retrieval, likelihood
 
 def rouge(preds, refs):
     from rouge_score import rouge_scorer
@@ -1129,37 +1288,49 @@ def evaluate_run(path, faith=None, use_bertscore=True, judge=None):
     return out
 
 
-def tool_benefit(agent_path, rag_path):
-    """Same model, same questions, same starting chunks: agent answer vs plain rag answer,
-    split by whether the agent chose to use a tool."""
-    rag = {(r['meeting_id'], r['query']): r for r in read_jsonl(rag_path)}
-    pairs = [(a, rag[(a['meeting_id'], a['query'])]) for a in read_jsonl(agent_path)
-             if (a['meeting_id'], a['query']) in rag]
-    out = []
-    for group, used in [('used tools', True), ('no tools', False)]:
-        sub = [(a, r) for a, r in pairs if (len(a['trace']) > 0) == used]
-        if not sub:
+def score_runs(paths, faith=None, judge=None, use_bertscore=True, cols=None):
+    """One row per run: model, stage, mode and the evaluate_run scores (only cols if given)."""
+    import pandas as pd
+    rows = []
+    for path in paths:
+        key, stage, mode = parse_run_name(Path(path).stem)
+        ev = evaluate_run(path, faith, use_bertscore=use_bertscore, judge=judge)
+        ev.pop('run')
+        rows.append({'model': key, 'stage': stage, 'mode': mode,
+                     **(ev if cols is None else {c: ev.get(c, float('nan')) for c in cols})})
+    return pd.DataFrame(rows)
+
+
+def retrieval_metrics(examples, meetings_by_id, retriever, ks=(1, 3, 5, 10)):
+    # only specific questions have gold spans
+    hits = {k: [] for k in ks}
+    recall = {k: [] for k in ks}
+    precision = {k: [] for k in ks}
+    ndcg = {k: [] for k in ks}
+    rr = []
+    for ex in examples:
+        if ex['qtype'] != 'specific':
             continue
-        refs = [a['answer'] for a, _ in sub]
-        with_tools = rouge_l_each([a['pred'] or '' for a, _ in sub], refs)
-        without = rouge_l_each([r['pred'] or '' for _, r in sub], refs)
-        out.append({'group': group, 'n': len(sub), 'rougeL_agent': float(np.mean(with_tools)),
-                    'rougeL_rag': float(np.mean(without)),
-                    'difference': float(np.mean(with_tools) - np.mean(without)),
-                    'agent_better_share': float(np.mean([x > y for x, y in zip(with_tools, without)]))})
-    return out
-
-
-def tool_decisions(agent_path):
-    """Did the agent use tools more often when its starting chunks missed the gold evidence?
-    Specific questions only, because only they have gold spans."""
-    rows = [r for r in read_jsonl(agent_path) if r.get('start_hit') is not None]
-    out = []
-    for group, hit in [('start had the evidence', True), ('start missed the evidence', False)]:
-        sub = [r for r in rows if r['start_hit'] == hit]
-        if sub:
-            out.append({'group': group, 'n': len(sub),
-                        'tool_use_rate': float(np.mean([len(r['trace']) > 0 for r in sub]))})
+        m = meetings_by_id[ex['meeting_id']]
+        ranked = retriever.rank_all(m, ex['query'])
+        rel = [overlaps(d.metadata['start'], d.metadata['end'], ex['spans']) for d in ranked]
+        n_rel = max(sum(rel), 1)
+        first = next((i for i, r in enumerate(rel) if r), None)
+        rr.append(0.0 if first is None else 1.0 / (first + 1))
+        for k in ks:
+            top = rel[:k]
+            hits[k].append(float(any(top)))
+            recall[k].append(sum(top) / n_rel)
+            precision[k].append(sum(top) / k)
+            # binary relevance: a hit at rank i counts 1 / log2(i + 1), divided by the best possible order
+            ideal = sum(1 / np.log2(i + 2) for i in range(min(k, sum(rel))))
+            ndcg[k].append(sum(r / np.log2(i + 2) for i, r in enumerate(top)) / ideal if ideal else 0.0)
+    out = {'n_questions': len(rr), 'MRR': float(np.mean(rr))}
+    for k in ks:
+        out[f'Hit@{k}'] = float(np.mean(hits[k]))
+        out[f'Recall@{k}'] = float(np.mean(recall[k]))
+        out[f'Precision@{k}'] = float(np.mean(precision[k]))
+        out[f'NDCG@{k}'] = float(np.mean(ndcg[k]))
     return out
 
 
@@ -1174,6 +1345,155 @@ def reference_likelihood(llm, rows):
         ent += b
     return {'questions': len(rows), 'tokens': len(lp), 'log_likelihood': float(np.mean(lp)),
             'perplexity': float(np.exp(-np.mean(lp))), 'entropy': float(np.mean(ent))}
+
+
+# 10. Cost: time, GPU memory and estimated FLOPs
+
+TIMING_FIELDS = ['step', 'model', 'seconds', 'peak_gb', 'tokens', 'tflops', 'gpu', 'stopped', 'when']
+
+# estimated FLOPs per token per parameter (Kaplan et al. 2020): a forward pass is 2, SFT with LoRA is 6
+# (forward, gradients through the frozen base, and the forward repeated by gradient checkpointing),
+# DPO is 8 (the same plus a forward pass of the frozen reference model)
+FLOPS_PER_PARAM = {'answer': 2, 'sft': 6, 'dpo': 8}
+
+
+def flops_per_token(key, kind):
+    # 4-bit loading does not change this, the GPU computes in 16-bit
+    return FLOPS_PER_PARAM[kind] * cfg.PARAMS_B.get(key, 0) * 1e9
+
+
+def log_time(step, model, seconds, peak_gb, tokens=0, tflops=0.0, stopped=False, path='results/timings.csv'):
+    """Adds one timed step to a csv. Time, memory and compute are reported next to the quality scores."""
+    import csv
+    import datetime
+    new = not Path(path).exists()
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    with open(path, 'a', newline='', encoding='utf-8') as f:
+        w = csv.DictWriter(f, fieldnames=TIMING_FIELDS)
+        if new:
+            w.writeheader()
+        w.writerow({'step': step, 'model': model, 'seconds': round(seconds, 1), 'peak_gb': round(peak_gb, 2),
+                    'tokens': int(tokens), 'tflops': round(tflops, 1), 'gpu': gpu_name(), 'stopped': stopped,
+                    'when': datetime.datetime.now().isoformat(timespec='seconds')})
+
+
+class Timer:
+    """Times a step (for example SFT training) with its peak GPU memory and logs it with log_time.
+    Set .tokens and .flops_per_token inside the block to log the estimated compute too.
+    A step stopped by an error is still logged and marked as stopped, so resumed steps can be added up."""
+
+    def __init__(self, step, model, path='results/timings.csv'):
+        self.step, self.model, self.path = step, model, path
+        self.tokens, self.flops_per_token = 0, 0.0
+
+    def __enter__(self):
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+        self.start = time.time()
+        return self
+
+    def __exit__(self, kind, err, tb):
+        import torch
+        peak = torch.cuda.max_memory_allocated() / 2**30 if torch.cuda.is_available() else 0.0
+        seconds = time.time() - self.start
+        tflops = self.tokens * self.flops_per_token / 1e12
+        log_time(self.step, self.model, seconds, peak, self.tokens, tflops, stopped=kind is not None, path=self.path)
+        print(f'{self.step} ({self.model}): {seconds / 60:.1f} min, peak GPU memory {peak:.1f} GB'
+              + (f', {self.tokens:,} tokens, about {tflops:,.0f} TFLOPs' if self.tokens else ''))
+        return False
+
+
+def read_timings(path='results/timings.csv'):
+    import pandas as pd
+    return pd.read_csv(path) if Path(path).exists() else pd.DataFrame(columns=TIMING_FIELDS)
+
+
+def cost_runs(res, n_questions, timings='results/timings.csv'):
+    """Answering cost per run: seconds, tokens and estimated GFLOPs per question, and peak GPU memory.
+    Runs made on another GPU without timing use the timing sample in results/time_samples/."""
+    cols = ['model', 'stage', 'mode', 'sec_per_question', 'run_minutes', 'tokens_per_question', 'gflops_per_question', 'gpu']
+    cost = res.reindex(columns=cols).copy()
+    cost['gpu'] = cost['gpu'].astype(object)
+    for path in glob.glob('results/time_samples/*.jsonl'):
+        key, stage, mode = parse_run_name(Path(path).stem)
+        ev = evaluate_run(path, use_bertscore=False)
+        row = (cost['model'] == key) & (cost['stage'] == stage) & (cost['mode'] == mode) & cost['sec_per_question'].isna()
+        for c in ['sec_per_question', 'tokens_per_question', 'gflops_per_question']:
+            cost.loc[row, c] = ev[c]
+        cost.loc[row, 'run_minutes'] = ev['sec_per_question'] * n_questions / 60
+        cost.loc[row, 'gpu'] = ev['gpu'] + ' (timing sample)'
+    answer = read_timings(timings)
+    answer = answer[answer['step'].astype(str).str.startswith('answer_')]
+    peak = answer.groupby('model')['peak_gb'].max()   # the model column holds the run name for answering steps
+    cost['peak_gb'] = [peak.get(f'{m}_{s}_{d}', float('nan')) for m, s, d in zip(cost['model'], cost['stage'], cost['mode'])]
+    return cost
+
+
+def cost_steps(timings='results/timings.csv'):
+    """Training and data steps. A step resumed over several sessions is added up."""
+    t = read_timings(timings)
+    steps = t[~t['step'].astype(str).str.startswith('answer_')]
+    steps = steps.groupby(['model', 'step', 'gpu'], as_index=False).agg(
+        minutes=('seconds', lambda s: s.sum() / 60), sessions=('seconds', 'size'),
+        peak_gb=('peak_gb', 'max'), tokens=('tokens', 'sum'), tflops=('tflops', 'sum'))
+    order = ['sft_data', 'sft_train', 'dpo_candidates', 'dpo_train']
+    return steps.sort_values('step', key=lambda s: s.map({k: i for i, k in enumerate(order)}))
+
+
+# 11. Analysis: gap closed, significance, ablation, agent behaviour
+
+def get_score(res, model, stage, mode, metric):
+    r = res[(res['model'] == model) & (res['stage'] == stage) & (res['mode'] == mode)]
+    return float(r[metric].iloc[0]) if len(r) else float('nan')
+
+
+def gap_closed(small_base, small_tuned, big):
+    """Share of the gap between the small base model and the big model closed by fine-tuning."""
+    gap = big - small_base
+    return float('nan') if abs(gap) < 1e-9 else (small_tuned - small_base) / gap
+
+
+def gap_table(res, mode, metrics=('faithfulness', 'rougeL', 'bertscore')):
+    # every small model against its same-family model, the cross-family model and the references
+    import pandas as pd
+    rows = []
+    for small, big in cfg.FAMILY.items():
+        for rival in [big, cfg.CROSS_FAMILY] + cfg.REFERENCE:
+            for metric in metrics:
+                base, sft, dpo, top = (get_score(res, small, 'base', mode, metric), get_score(res, small, 'sft', mode, metric),
+                                       get_score(res, small, 'dpo', mode, metric), get_score(res, rival, 'base', mode, metric))
+                rows.append({'small model': small, 'compared with': rival, 'metric': metric, 'base small': base,
+                             '+SFT': sft, '+SFT+DPO': dpo, 'bigger model': top,
+                             'gap closed (SFT)': gap_closed(base, sft, top), 'gap closed (DPO)': gap_closed(base, dpo, top)})
+    return pd.DataFrame(rows)
+
+
+def plot_main_chart(res, path='results/main_chart.png'):
+    """Every model in rag and agent mode: base small, tuned small (SFT + DPO), then each bigger model."""
+    import matplotlib.pyplot as plt
+    bars = [(s, 'base', f'{s} base') for s in cfg.SMALL_MODELS] + [(s, 'dpo', f'{s} + SFT + DPO') for s in cfg.SMALL_MODELS]
+    bars += [(b, 'base', f'{b} base') for b in dict.fromkeys(list(cfg.FAMILY.values()) + [cfg.CROSS_FAMILY] + cfg.REFERENCE)]
+    colors = ['#2a78d6', '#eb6834', '#1baf7a', '#eda100', '#e87ba4', '#008300', '#6250d6', '#e34948']   # fixed order
+    metrics, modes = ['rougeL', 'bertscore', 'faithfulness'], ['agent', 'rag']
+    fig, axes = plt.subplots(len(modes), len(metrics), figsize=(14, 7.5), squeeze=False)
+    x = np.arange(len(bars))
+    for row, mode in zip(axes, modes):
+        for ax, metric in zip(row, metrics):
+            vals = [get_score(res, m, stage, mode, metric) for m, stage, _ in bars]
+            b = ax.bar(x, vals, width=0.8, color=colors[:len(bars)], edgecolor='white', linewidth=2)
+            ax.bar_label(b, fmt='%.3f', fontsize=8, padding=2)   # values on the bars, colour is not the only cue
+            ax.set_title(f'{metric}, {mode} mode', fontsize=10)
+            ax.set_xticks([])
+            ax.set_ylim(0, max(v for v in vals if v == v) * 1.18)
+            ax.grid(axis='y', alpha=0.25)
+            ax.spines[['top', 'right']].set_visible(False)
+    handles = [plt.Rectangle((0, 0), 1, 1, color=c) for c in colors[:len(bars)]]
+    fig.legend(handles, [label for *_, label in bars], loc='lower center', ncol=len(bars), frameon=False, fontsize=9)
+    fig.suptitle('Tuned 1.7B vs bigger models (150 test questions)')
+    plt.tight_layout(rect=(0, 0.05, 1, 1))
+    plt.savefig(path, dpi=200)
+    plt.show()
 
 
 def paired_bootstrap(a, b, n=2000, seed=cfg.SEED):
@@ -1209,7 +1529,115 @@ def compare_runs(path_a, path_b, faith=None, judge=None):
     return out
 
 
-def gap_closed(small_base, small_tuned, big):
-    """Share of the gap between the small base model and the big model closed by fine-tuning."""
-    gap = big - small_base
-    return float('nan') if abs(gap) < 1e-9 else (small_tuned - small_base) / gap
+def significance(tuned, others, faith=None, judge=None, modes=('agent', 'rag')):
+    """tuned and others are run paths with {mode} in them. difference = tuned minus the other run."""
+    import pandas as pd
+    rows = []
+    for mode in modes:
+        for other in others:
+            a, b = other.format(mode=mode), tuned.format(mode=mode)
+            if Path(a).exists() and Path(b).exists():
+                rows += [{'mode': mode, 'compared with': a[:-6], **r} for r in compare_runs(a, b, faith, judge)]
+    return pd.DataFrame(rows)
+
+
+def ablation(res, cols=('rougeL', 'bertscore', 'faithfulness', 'hallucination_rate', 'loop_rate', 'avg_words')):
+    # zero-shot, standard RAG, agentic RAG, then fine-tuning, for each small model
+    import pandas as pd
+    order = [('base', 'zeroshot'), ('base', 'rag'), ('base', 'agent'), ('sft', 'rag'), ('sft', 'agent'), ('dpo', 'rag'), ('dpo', 'agent')]
+    rows = []
+    for small in cfg.SMALL_MODELS:
+        for stage, mode in order:
+            r = res[(res['model'] == small) & (res['stage'] == stage) & (res['mode'] == mode)]
+            if len(r):
+                rows.append({'model': small, 'setup': f'{stage} + {mode}', **r[list(cols)].iloc[0].to_dict()})
+    return pd.DataFrame(rows)
+
+
+def rouge_by_qtype(paths):
+    import pandas as pd
+    out = []
+    for path in paths:
+        rows = read_jsonl(path)
+        row = {'run': Path(path).stem}
+        for qtype in ['general', 'specific']:
+            sub = [r for r in rows if r['qtype'] == qtype]
+            if sub:
+                row[f'rougeL_{qtype}'] = rouge([r['pred'] for r in sub], [r['answer'] for r in sub])['rougeL']
+        out.append(row)
+    return pd.DataFrame(out)
+
+
+def tool_usage(paths):
+    # calls of each tool per question, and the share of answers with a format error
+    import pandas as pd
+    from collections import Counter
+    usage = []
+    for path in paths:
+        rows = read_jsonl(path)
+        c = Counter(step['tool'] for r in rows for step in r['trace'])
+        usage.append({'run': Path(path).stem, **{t: round(n / len(rows), 2) for t, n in c.items()},
+                      'format_error_rate': round(sum(r['format_errors'] > 0 for r in rows) / len(rows), 2)})
+    return pd.DataFrame(usage).fillna(0)
+
+
+def tool_benefit(agent_path, rag_path):
+    """Same model, same questions, same starting chunks: agent answer vs plain rag answer,
+    split by whether the agent chose to use a tool."""
+    rag = {(r['meeting_id'], r['query']): r for r in read_jsonl(rag_path)}
+    pairs = [(a, rag[(a['meeting_id'], a['query'])]) for a in read_jsonl(agent_path)
+             if (a['meeting_id'], a['query']) in rag]
+    out = []
+    for group, used in [('used tools', True), ('no tools', False)]:
+        sub = [(a, r) for a, r in pairs if (len(a['trace']) > 0) == used]
+        if not sub:
+            continue
+        refs = [a['answer'] for a, _ in sub]
+        with_tools = rouge_l_each([a['pred'] or '' for a, _ in sub], refs)
+        without = rouge_l_each([r['pred'] or '' for _, r in sub], refs)
+        out.append({'group': group, 'n': len(sub), 'rougeL_agent': float(np.mean(with_tools)),
+                    'rougeL_rag': float(np.mean(without)),
+                    'difference': float(np.mean(with_tools) - np.mean(without)),
+                    'agent_better_share': float(np.mean([x > y for x, y in zip(with_tools, without)]))})
+    return out
+
+
+def tool_benefit_table(agent_paths):
+    import pandas as pd
+    rows = []
+    for path in agent_paths:
+        rag_path = path.replace('_agent.jsonl', '_rag.jsonl')
+        if Path(rag_path).exists():
+            rows += [{'run': Path(path).stem, **row} for row in tool_benefit(path, rag_path)]
+    return pd.DataFrame(rows)
+
+
+def tool_decisions(agent_path):
+    """Did the agent use tools more often when its starting chunks missed the gold evidence?
+    Specific questions only, because only they have gold spans."""
+    rows = [r for r in read_jsonl(agent_path) if r.get('start_hit') is not None]
+    out = []
+    for group, hit in [('start had the evidence', True), ('start missed the evidence', False)]:
+        sub = [r for r in rows if r['start_hit'] == hit]
+        if sub:
+            out.append({'group': group, 'n': len(sub),
+                        'tool_use_rate': float(np.mean([len(r['trace']) > 0 for r in sub]))})
+    return out
+
+
+def tool_decisions_table(agent_paths):
+    import pandas as pd
+    return pd.DataFrame([{'run': Path(p).stem, **row} for p in agent_paths for row in tool_decisions(p)])
+
+
+def dpo_attempts(attempts, key, faith, cols=('rouge1', 'rougeL', 'bertscore', 'faithfulness', 'hallucination_rate', 'loop_rate', 'avg_words')):
+    # attempts: name -> (runs folder, stage)
+    import pandas as pd
+    rows = []
+    for name, (folder, stage) in attempts.items():
+        for mode in ['rag', 'agent']:
+            path = f'{folder}/{key}_{stage}_{mode}.jsonl'
+            if Path(path).exists():
+                ev = evaluate_run(path, faith)
+                rows.append({'attempt': name, 'mode': mode, **{c: ev[c] for c in cols}})
+    return pd.DataFrame(rows)

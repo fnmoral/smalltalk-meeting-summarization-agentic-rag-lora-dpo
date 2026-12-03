@@ -100,7 +100,7 @@ Every model is loaded in 4-bit and answers the same 150 test questions, so the c
 | ROUGE-1/2/L | How many words and phrases match the human summary. The standard QMSum measure, so results can be compared with the paper |
 | BERTScore | How close the meaning is to the human summary. Catches correct answers written in other words, which ROUGE misses |
 | Faithfulness (HHEM) | Is the summary supported by the text the model read? Under 0.5 counts as a hallucination. ROUGE and BERTScore can be high for a summary that makes things up, so this measures the main risk of a summarizer directly. HHEM is open, small and built for this. The `zeroshot` 6,000-token input needs about 8 GB of GPU memory in HHEM, so those runs were scored separately on a 16 GB cloud GPU |
-| Faithfulness (MiniCheck) | A second, independent faithfulness judge (notebook 4). HHEM is part of the DPO reward, so the model could have learned to please it. MiniCheck was never used in training. Under 0.5 counts as unsupported. Zero-shot is skipped |
+| Faithfulness (MiniCheck) | A second, independent faithfulness judge (section 8). HHEM is part of the DPO reward, so the model could have learned to please it. MiniCheck was never used in training. Under 0.5 counts as unsupported. Zero-shot is skipped |
 | Hit, Recall, Precision, MRR, NDCG | Did the search find the chunks that hold the answer, and rank them high? Separates a search failure from a writing failure |
 | Loop rate | Share of answers stuck repeating a phrase (under 80% distinct 4-grams). Added after SFT made the model loop with greedy decoding |
 | Tool use rate, format errors | How the agent behaved: does it use tools at all, and can it follow the tool format |
@@ -127,7 +127,7 @@ Two extra checks for the agent:
 
 All of these work the same way for every model, whatever its tokenizer, and they score the text that comes out, not what happens inside the model.
 
-**Measured but not used to rank the models: retrieval.** Hit, Recall, Precision, MRR and NDCG are the same for every model, because every model gets the same retrieved chunks. They do not separate the models. They show how much evidence the models had to work with. NDCG@k (notebook 4) gives a relevant chunk more credit the higher it is ranked:
+**Measured but not used to rank the models: retrieval.** Hit, Recall, Precision, MRR and NDCG are the same for every model, because every model gets the same retrieved chunks. They do not separate the models. They show how much evidence the models had to work with. NDCG@k (section 8.8) gives a relevant chunk more credit the higher it is ranked:
 
 | Test set, 130 questions with gold spans | @3 | @5 | @8 (used) | @10 |
 |---|---|---|---|---|
@@ -138,7 +138,7 @@ All of these work the same way for every model, whatever its tokenizer, and they
 
 MRR is 0.648. QMSum only says if a chunk overlaps the answer or not, so NDCG uses yes/no relevance and mostly agrees with MRR and Recall. It would matter more with a reranker or fewer chunks, where the order inside the top 8 decides what the model sees.
 
-**Measured but not used to rank the models: log-likelihood, perplexity and entropy.** Notebook 4 checks how likely each Qwen model finds the human summary when it reads the same rag prompt. These are 11,144 summary tokens over 150 test questions:
+**Measured but not used to rank the models: log-likelihood, perplexity and entropy.** Section 8.8 checks how likely each Qwen model finds the human summary when it reads the same rag prompt. These are 11,144 summary tokens over 150 test questions:
 
 | Model | Log-likelihood per token | Perplexity | Entropy |
 |---|---|---|---|
@@ -188,13 +188,13 @@ Gold chunks are never added at test time. That would be cheating, because a real
 - In half of them the starting excerpts hold the evidence, and the target answer is given right away. This teaches the model not to call tools it does not need.
 - In the other half the gold chunks are removed from the starting excerpts on purpose. The target is a tool call that brings them back (checked against the real tool output), followed by the answer. This teaches the model to notice when evidence is missing.
 
-The bigger models are not trained, so this does not change the baselines. The tool checks in notebook 3 show if the trained model uses tools more when its excerpts miss the evidence, and if those answers are better.
+The bigger models are not trained, so this does not change the baselines. The tool checks in section 7.9 show if the trained model uses tools more when its excerpts miss the evidence, and if those answers are better.
 
 **Small differences are tested.** Summary scores between models are often close, so every comparison with the tuned small model gets a 95% interval from a paired bootstrap over the same test questions. A difference only counts if the interval does not include 0.
 
 **Training examples are capped at 3,072 tokens.** This holds a median of 8 chunks plus the answer, the same as at test time. Measured on the longest examples, SFT of the 1.7B model peaks at about 3.4 GB of GPU memory and DPO at about 2.8 GB, so both fit on a small GPU. DPO prompts are cut to the same limit together with the longest possible answer, so the summaries being compared are never cut off.
 
-**Cost is measured, not only quality.** A small model is only worth it if it is also cheaper, so every answer saves its time, its GPU and its token counts, and every training step logs its time, peak GPU memory and tokens to `results/timings.csv`. FLOPs are estimated with the standard rule from Kaplan et al. (2020): a forward pass costs about 2 FLOPs per parameter per token. SFT with LoRA costs about 6, because the gradients still pass back through the frozen model and gradient checkpointing repeats the forward pass. DPO costs about 8, because the frozen reference model adds another forward pass. Loading in 4-bit saves memory but not FLOPs, since the GPU computes in 16-bit. Times are only compared on the same GPU. The Qwen3-4B runs were made on Colab before timing was added, so notebook 1 times a sample of 20 questions again on the local GPU. The 8B reference does not fit on a small GPU, so its time is not reported.
+**Cost is measured, not only quality.** A small model is only worth it if it is also cheaper, so every answer saves its time, its GPU and its token counts, and every training step logs its time, peak GPU memory and tokens to `results/timings.csv`. FLOPs are estimated with the standard rule from Kaplan et al. (2020): a forward pass costs about 2 FLOPs per parameter per token. SFT with LoRA costs about 6, because the gradients still pass back through the frozen model and gradient checkpointing repeats the forward pass. DPO costs about 8, because the frozen reference model adds another forward pass. Loading in 4-bit saves memory but not FLOPs, since the GPU computes in 16-bit. Times are only compared on the same GPU. The Qwen3-4B runs were made on Colab before timing was added, so section 4.6 times a sample of 20 questions again on the local GPU. The 8B reference does not fit on a small GPU, so its time is not reported.
 
 **DPO also fixes repetition loops.** Test answers use greedy decoding (always the most likely next word) so results can be repeated. After SFT, the small model sometimes got stuck repeating a phrase with greedy decoding, in about a quarter of its answers, while no base model did. The first DPO run sampled all 4 candidates with randomness, and sampled answers almost never loop, so DPO never saw the problem. Now one candidate is written greedily, and the score is multiplied by the share of distinct 4-grams, so a loop always ends up as the rejected summary. The DPO learning rate was also raised from 5e-6 to 5e-5, because the lower rate barely changed the LoRA adapter. That run fixed the loops but made answers half the human length, so the score is now also multiplied by the length ratio to the human summary, and the SFT loss on the chosen summary is added to the DPO loss (RPO), which keeps the model close to the good summaries. A repetition penalty at test time was not used, because it would change the answers of every model and the baselines would need to be rerun. See `report_notes.md` for the numbers.
 
@@ -225,7 +225,7 @@ Agent mode, 150 test questions. Every difference between the tuned 1.7B and the 
 
 **Cost.** In rag mode the tuned 1.7B uses about 7.3 TFLOPs per answer against 17.0 for Qwen3-4B (2.3x less), takes 4.9 s against 6.4 s, and peaks at 2.7 GB of GPU memory against 3.9 GB. In agent mode it still uses about half the compute (10.2 vs 19.4 TFLOPs), but it is slower (9.3 vs 7.9 s), because it calls tools on 23% of questions against 2% for Qwen3-4B, and every tool call is another round of writing. Training took about 2.5 hours on one consumer GPU with a 3.4 GB peak. The adapter file is 35 MB (17.4M trained parameters, about 1% of the model). In 4-bit the 1.7B weights take about 1 GB, which is in the range of phone-class hardware. This was not tested on a phone.
 
-## Extra checks (notebook 4)
+## Extra checks (section 8)
 
 Three checks for the obvious doubts about the main result.
 
@@ -259,28 +259,25 @@ The tuned model still beats every other model on ROUGE-L, HHEM and MiniCheck on 
 
 | File | What it does |
 |---|---|
-| `config.py` | Every setting in one place: models, hyperparameters, prompts, and where to run |
+| `config.yaml` | Every setting in one place: models, hyperparameters, prompts, and where to run |
 | `requirements.txt` | The libraries to install |
-| `smalltalk.py` | All shared code: data loading, chunking, search, tools, the agent, model loading, metrics |
-| `1_data_rag_baselines.ipynb` | Data overview, search quality, and base results for every model |
-| `2_lora_sft_dpo.ipynb` | SFT and DPO training for one small model at a time |
-| `3_final_evaluation.ipynb` | Runs the trained models and builds all tables and charts |
-| `4_extra_checks.ipynb` | The extra checks: a second faithfulness judge, unseen meetings, a second DPO run, and the metrics left out of the main tables (NDCG, perplexity, entropy) |
+| `smalltalk.py` | All the functions the notebook calls, in the same order as the notebook: setup, data, retrieval, agent, models, running experiments, SFT, DPO, metrics, cost, analysis. It also reads `config.yaml` |
+| `SmallTalk.ipynb` | The whole project in one notebook: 1 data, 2 retrieval, 3 agent tools, 4 baselines, 5 LoRA SFT, 6 DPO, 7 evaluation, 8 extra checks (second faithfulness judge, unseen meetings, second DPO run, NDCG and perplexity), 9 findings |
 | `report_notes.md` | Changes made during the project and the reason for each, for the report |
-| `runs/` | Every model answer, one jsonl file per run (`<model>_<stage>_<mode>`), with the context it read, its tool calls, time and token counts. `runs/old/` holds the two earlier DPO attempts, described in `report_notes.md`. Notebook 4 writes `runs/unseen/` (unseen meetings), `runs/seed7/` (second DPO run) and `runs/repro/` (the rerun in a fresh install) |
-| `results/` | Result tables (csv), the main chart, saved faithfulness scores (`faith/`, `minicheck/`), training logs and the timing logs (`timings_checks.csv` for notebook 4). Notebook 4 also writes `retrieval_ndcg.csv` and `likelihood.csv` |
+| `runs/` | Every model answer, one jsonl file per run (`<model>_<stage>_<mode>`), with the context it read, its tool calls, time and token counts. `runs/old/` holds the two earlier DPO attempts, described in `report_notes.md`. Section 8 writes `runs/unseen/` (unseen meetings), `runs/seed7/` (second DPO run) and `runs/repro/` (the rerun in a fresh install) |
+| `results/` | Result tables (csv), the main chart, saved faithfulness scores (`faith/`, `minicheck/`), training logs and the timing logs (`timings_checks.csv` for section 8). Section 8 also writes `retrieval_ndcg.csv` and `likelihood.csv` |
 | `adapters/` | The final LoRA adapters of the 1.7B model after SFT and after DPO, and the second DPO run (`qwen3_17b_dpo_seed7`) |
 | `data/` | The DPO candidates: 4 summaries per DPO question with their faithfulness and ROUGE-L scores |
 
 ## How to run
 
-Run the notebooks in order: 1, 2 (once per small model, by changing `MODEL_KEY` in `config.py`), then 3, then 4 for the extra checks. Notebook 4 takes about 7 hours on a small GPU. The `SMALLTALK_PARTS` environment variable (`seed`, `unseen_small`, `unseen_big`) splits it into shorter sessions. The first cells install the libraries with `pip install -r requirements.txt`.
+Open `SmallTalk.ipynb` and run the Setup cells, then the sections in order. The first cell installs the libraries with `pip install -r requirements.txt`. Each section can also run on its own after Setup (sections 5 and 6 also need the first cell of section 5), which helps when a cloud session disconnects. Sections 5 and 6 tune one small model; change `MODEL_KEY` in `config.yaml` to tune another. Section 8 takes about 7 hours on a small GPU. `CHECK_PARTS` in `config.yaml`, or the `SMALLTALK_PARTS` environment variable (`seed`, `unseen_small`, `unseen_big`, `likelihood`), splits it into shorter sessions.
 
-To change a setting, edit `config.py`, save it, and run the Config cell of the notebook again. The shared code is a `.py` file and not a notebook because all three notebooks need the same functions, and a notebook can't cleanly import code from another notebook.
+To change a setting, edit `config.yaml`, save it, and run the Config cell of the notebook again. The functions live in `smalltalk.py` so the notebook shows the steps and results without long helper code, and the settings live in `config.yaml` so they can be changed without touching code. Write small numbers with a dot (`2.0e-4`, not `2e-4`), otherwise YAML reads them as text.
 
-Nothing is downloaded twice. The dataset and the base models go into one downloads folder (`QMSum/` and `models/` inside it). Each notebook checks that folder first and only downloads what is missing. The fine-tuned adapters are saved in `adapters/`, and notebook 2 skips training when an adapter is already there (set `RETRAIN = True` to train again). The downloads folder is `downloads/` next to the notebooks on the server, and `~/smalltalk_downloads` on a local computer so the large model files stay out of a cloud-synced project folder. On Colab it is `/content/downloads` on the Colab disk, because the models are too large for a free Google Drive. That folder is emptied when the Colab session ends, so models download again in a new session. Results and fine-tuned adapters are still saved on Drive. Set `DOWNLOADS` in `config.py` to use another folder.
+Nothing is downloaded twice. The dataset and the base models go into one downloads folder (`QMSum/` and `models/` inside it). The notebook checks that folder first and only downloads what is missing. The fine-tuned adapters are saved in `adapters/`, and sections 5 and 6 skip training when an adapter is already there (set `RETRAIN: true` to train again). The downloads folder is `downloads/` next to the notebook on the server, and `~/smalltalk_downloads` on a local computer so the large model files stay out of a cloud-synced project folder. On Colab it is `/content/downloads` on the Colab disk, because the models are too large for a free Google Drive. That folder is emptied when the Colab session ends, so models download again in a new session. Results and fine-tuned adapters are still saved on Drive. Set `DOWNLOADS` in `config.yaml` to use another folder.
 
-`RUN_ON` in `config.py` says where the notebooks run:
+`RUN_ON` in `config.yaml` says where the notebook runs:
 
 | `RUN_ON` | Machine | What changes |
 |---|---|---|
@@ -291,24 +288,24 @@ Nothing is downloaded twice. The dataset and the base models go into one downloa
 
 The setting only changes speed and what fits in memory. It never changes an experiment setting, so results from different machines can be combined.
 
-On Colab, put `smalltalk.py`, `config.py` and `requirements.txt` in `MyDrive/smalltalk/`. Results are saved there one line at a time, so after a disconnect you can run the same cell again and it continues where it stopped.
+On Colab, put `smalltalk.py`, `config.yaml` and `requirements.txt` in `MyDrive/smalltalk/`. Results are saved there one line at a time, so after a disconnect you can run the same cell again and it continues where it stopped.
 
 ## Running it from this repo on another machine
 
-Everything needed is in the repo except the dataset and the base models, which the notebooks download on their own.
+Everything needed is in the repo except the dataset and the base models, which the notebook downloads on its own.
 
 1. Clone the repo. On Linux or WSL (native Windows Python does not handle 4-bit loading well), make a Python 3.12 environment and run `pip install -r requirements.txt`.
-2. Run the notebooks in order: 1, then 2, then 3. All three notebooks skip work that is already done:
+2. Run `SmallTalk.ipynb` from the top. It skips work that is already done:
    - **Answers:** a run whose file in `runs/` already has all 150 answers is skipped.
    - **Training:** if the adapter is in `adapters/`, training is skipped.
    - **Faithfulness:** scores saved in `results/faith/` are reused.
 
-   So on a fresh clone, notebook 3 rebuilds every table and the chart in about 15 minutes without generating any answers.
+   So on a fresh clone, the notebook rebuilds every table and the chart without generating any answers or training.
 3. To redo something, remove what it produced:
    - **One run:** delete its file in `runs/`.
-   - **Training:** set `RETRAIN = True` in `config.py`, or delete the adapter.
-   - **DPO pairs:** the candidates are kept in `data/`. Changing the reward only needs notebook 2's pairs and training cells, not new candidates.
-4. To add a new test, for example another model, add it to `BIG_MODELS` and `PARAMS_B` in `config.py` and run notebook 1. Only the new runs are generated.
+   - **Training:** set `RETRAIN: true` in `config.yaml`, or delete the adapter.
+   - **DPO pairs:** the candidates are kept in `data/`. Changing the reward only needs sections 6.2 and 6.3, not new candidates.
+4. To add a new test, for example another model, add it to `BIG_MODELS` and `PARAMS_B` in `config.yaml` and run section 4. Only the new runs are generated.
 
 Times in `results/` were measured on one local GPU. They are only comparable with times from the same GPU, so a new machine should time its own runs.
 
@@ -316,9 +313,9 @@ Times in `results/` were measured on one local GPU. They are only comparable wit
 
 - Baselines done for every model, SFT done
 - All runs done. In agent mode the tuned 1.7B beats Qwen3-4B, Qwen3-8B and Ministral 3 3B on ROUGE-L and faithfulness (all differences significant), with BERTScore level. See `results/` and `report_notes.md`
-- Extra checks done (notebook 4): the result holds with a second faithfulness judge, on unseen meetings (with a smaller lead) and with a second DPO seed
-- Metrics left out of the main tables measured (notebook 4, section 4): NDCG@k for retrieval, and log-likelihood, perplexity and entropy of the human summaries
+- Extra checks done (section 8): the result holds with a second faithfulness judge, on unseen meetings (with a smaller lead) and with a second DPO seed
+- Metrics left out of the main tables measured (section 8.8): NDCG@k for retrieval, and log-likelihood, perplexity and entropy of the human summaries
 
 Search quality on the 130 test questions with gold spans: MRR 0.648, Hit@8 0.915, Recall@8 0.566.
 
-Locally, run the notebooks from WSL (Linux) in a Python environment with `requirements.txt` installed. Native Windows Python does not support `bitsandbytes` 4-bit loading well.
+Locally, run the notebook from WSL (Linux) in a Python environment with `requirements.txt` installed. Native Windows Python does not support `bitsandbytes` 4-bit loading well.

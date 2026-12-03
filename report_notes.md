@@ -2,6 +2,14 @@
 
 Newest first. Each entry says what was found, what changed, and the reason.
 
+## 2026-12-02: One notebook and config.yaml
+
+- The course asks for one Jupyter file, so the four notebooks were merged into `SmallTalk.ipynb`. The saved outputs of every cell were kept.
+- Old notebook to new section (older entries below use the old names): notebook 1 = sections 1 to 4, notebook 2 = sections 5 and 6, notebook 3 = section 7, notebook 4 = section 8 (its section 4 = 8.8). Section 9 sums up the findings.
+- Helper code that was repeated or long (running a model, SFT and DPO training, DPO pairs, table builders, the main chart, significance) moved into `smalltalk.py`, ordered like the notebook. No experiment logic changed.
+- `config.py` became `config.yaml`, read by `smalltalk.load_config`. Every value was checked to load with the same value and type as before. The adapter paths built from `MODEL_KEY` and the `SMALLTALK_PARTS` override are set in the loader.
+- Check: the merged notebook was run from the top in a copy of the project (nothing new generated, `SMALLTALK_PARTS=none`) and its tables were compared with the saved ones.
+
 ## 2026-12-02: Metrics left out of the main tables (notebook 4, section 4)
 
 - Question raised: why no log-likelihood, perplexity, entropy or NDCG? Hit, Recall, Precision and MRR were already measured (notebook 1).
